@@ -1,32 +1,48 @@
 """Machine-bound encrypted connection storage and approval-bound tool dispatch."""
 
-from contextlib import closing, contextmanager
-import ctypes
-from ctypes import wintypes
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import base64
+import ctypes
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import secrets
 import sqlite3
+import time
+from contextlib import closing, contextmanager
+from ctypes import wintypes
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from tempfile import mkstemp
 from threading import Lock
-import time
+from typing import Any
 from urllib.parse import parse_qsl, unquote
 from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 
 from connection_providers import (
-    CLOUD_PRESETS, CONFIG_FIELDS, EMAIL_PRESETS, SECRET_FIELDS, ConnectionError, calendar_window,
-    checked_number, checked_text, cloud_url, email_address, endpoint, execute_provider, github_branch,
-    github_repo, parse_datetime, test_provider, validate_config,
+    CLOUD_PRESETS,
+    CONFIG_FIELDS,
+    EMAIL_PRESETS,
+    SECRET_FIELDS,
+    ConnectionError,
+    calendar_window,
+    checked_number,
+    checked_text,
+    cloud_model_catalog,
+    cloud_url,
+    email_address,
+    endpoint,
+    execute_provider,
+    github_branch,
+    github_repo,
+    parse_datetime,
+    test_provider,
+    validate_config,
 )
-
+from database import open_database
 
 _KEY_NAME = ".superai_secret.key"
 _STORE_NAME = "connections.enc"
@@ -100,8 +116,9 @@ def _dpapi(value, *, protect):
     function.restype = wintypes.BOOL
     kernel.LocalFree.argtypes = [ctypes.c_void_p]
     kernel.LocalFree.restype = ctypes.c_void_p
-    source, source_buffer = _data_blob(value)
-    entropy, entropy_buffer = _data_blob(_DPAPI_ENTROPY)
+    # The local references keep the pointer targets alive during the native call.
+    source, _source_buffer = _data_blob(value)
+    entropy, _entropy_buffer = _data_blob(_DPAPI_ENTROPY)
     result = _DataBlob()
     # User-scope DPAPI uses the signed-in Windows profile and prevents credential prompts.
     if not function(ctypes.byref(source), None, ctypes.byref(entropy), None, None, 0x01, ctypes.byref(result)):
@@ -129,7 +146,7 @@ def _json(value):
 
 
 def _utc_now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _merge_config(kind, existing, provided):
@@ -148,7 +165,9 @@ def _merge_config(kind, existing, provided):
             config.pop("path", None)
     if kind == "cloud" and profile_changed:
         config = provided
-    normalized = validate_config(kind, config)
+    unchanged_cloud_model = kind == "cloud" and all(config.get(key) == existing.get(key)
+        for key in ("provider", "api_key", "endpoint", "account_id", "model"))
+    normalized = validate_config(kind, config, require_eligible=not unchanged_cloud_model)
     secret = ""
     changed = False
     if kind == "email":
@@ -206,7 +225,7 @@ def _secrets(config):
             if decoded.startswith("private-") and len(decoded) >= 14:
                 values.add(decoded.removeprefix("private-"))
     if config.get("username") and config.get("password"):
-        values.add(base64.b64encode(f"{config['username']}:{config['password']}".encode("utf-8")).decode("ascii"))
+        values.add(base64.b64encode(f"{config['username']}:{config['password']}".encode()).decode("ascii"))
     return tuple(sorted(values, key=len, reverse=True))
 
 
@@ -363,6 +382,30 @@ class ConnectionsHub:
                           and record["config"].get("free_plan_confirmed") is True]
         return sorted(candidates, key=lambda record: record["priority"])
 
+    def cloud_models(self, identifier, *, refresh=False):
+        """Discover models using a saved cloud key and return public catalog metadata."""
+        with self._locked():
+            record = self._found(self._load(), identifier)
+        if record["kind"] != "cloud":
+            raise ConnectionError("Model discovery requires a saved AI Cloud Compute connection.")
+        config = record["config"]
+        catalog = cloud_model_catalog(config, refresh=refresh)
+        with self._locked():
+            current = self._found(self._load(), identifier)
+            if current["revision"] != record["revision"]:
+                raise ConnectionError("The connection changed during model discovery. Refresh it again.")
+        provider = config["provider"]
+        selected = config["model"]
+        selectable = catalog.models
+        if catalog.source == "stale":
+            presets = CLOUD_PRESETS[provider]["models"]
+            selectable = tuple(model for model in catalog.models if model in presets)
+        recommended = selectable[0] if selectable else None
+        return {"provider": provider, "models": [{"id": model, "label": model, "selectable": model in selectable}
+                                                   for model in catalog.models], "selected": selected,
+                "selected_available": selected in selectable, "recommended": recommended,
+                "source": catalog.source, "checked_at": catalog.checked_at, "note": catalog.note}
+
     def save(self, kind, label, config, *, enabled=True, connection_id=None, test=True):
         label = checked_text(label, "connection name", 120)
         if not isinstance(kind, str) or kind not in _KINDS or type(enabled) is not bool or type(test) is not bool:
@@ -488,7 +531,7 @@ class ConnectionsHub:
             return {"start": start.isoformat(timespec="seconds"), "end": end.isoformat(timespec="seconds"), "limit": limit(25)}
         if action == "create_reminder":
             when = parse_datetime(arguments.get("at", ""), "reminder time")
-            if when <= datetime.now(timezone.utc):
+            if when <= datetime.now(UTC):
                 raise ConnectionError("Choose a reminder time in the future.")
             return {"title": checked_text(arguments.get("title", ""), "reminder title", 300), "at": when.isoformat(timespec="seconds"),
                     "text": checked_text(arguments.get("text", ""), "reminder note", 3500, optional=True, multiline=True)}
@@ -532,7 +575,7 @@ class ConnectionsHub:
         signature = self._sign(connection_id, action, preview, requires, revision, payload, nonce, expires)
         return PreparedAction(connection_id, action, preview, requires, revision, payload, nonce, expires, signature)
 
-    def execute(self, prepared, *, approved=False):
+    def execute(self, prepared, *, approved=False) -> dict[str, Any]:
         if not isinstance(prepared, PreparedAction):
             raise ConnectionError("Prepare the connection operation before executing it.")
         expected = self._sign(prepared.connection_id, prepared.action, prepared.preview, prepared.needs_approval,
@@ -558,7 +601,8 @@ class ConnectionsHub:
         result = execute_provider(record["kind"], prepared.action, config, args, self.workspace)
         if record["status"] == "untested":
             self._verified_after_use(prepared.connection_id, prepared._revision)
-        return _redact(result, _secrets(config))
+        hidden = _secrets(config)
+        return {key: _redact(value, hidden) for key, value in result.items()}
 
     def _verified_after_use(self, identifier, revision):
         try:
@@ -576,7 +620,7 @@ class ConnectionsHub:
     def _schedule(self):
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.state_dir / "superai.db", timeout=10)) as db, db:
+            with closing(open_database(self.state_dir / "superai.db")) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("""CREATE TABLE IF NOT EXISTS reminders (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL, dismissed_at TEXT

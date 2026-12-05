@@ -30,12 +30,14 @@ class Activities:
     def stop(self):
         count = 0
         for activity in tuple(self.active):
-            task_pending = activity.stream_task is not None and not activity.stream_task.done() and not activity.stream_task.cancelling()
+            task = activity.stream_task
+            if task is not None and (task.done() or task.cancelling()):
+                task = None
             if not activity.cancellation.cancelled:
                 activity.cancellation.cancel()
                 count += 1
-            elif task_pending:
+            elif task is not None:
                 count += 1
-            if task_pending:
-                activity.stream_task.cancel()
+            if task is not None:
+                task.cancel()
         return count

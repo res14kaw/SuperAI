@@ -19,6 +19,7 @@ const cloudProviders = {
   groq: 'Groq Cloud', gemini: 'Google AI Studio / Gemini', openrouter: 'OpenRouter',
   cloudflare: 'Cloudflare Workers AI', custom: 'Custom OpenAI-Compatible Endpoint'
 };
+const discoverableProviders = new Set(['groq', 'gemini', 'openrouter']);
 
 function route(id) {
   return `/connections/${encodeURIComponent(id)}`;
@@ -33,6 +34,7 @@ export function createConnectionsHub(deps) {
   let editing = null;
   let revision = 0;
   let viewRequest = 0;
+  const modelCatalogs = new Map();
 
   function updateBadge() {
     const count = connections.filter((connection) => connection.enabled).length;
@@ -68,6 +70,26 @@ export function createConnectionsHub(deps) {
 
   function labelFor(connection) {
     return connection.label || kindNames[connection.kind];
+  }
+
+  function modelRefreshButton(connection, error, onRefresh) {
+    const refresh = button('Refresh Models');
+    refresh.addEventListener('click', handleUpdate(error, async () => {
+      refresh.disabled = true;
+      refresh.textContent = 'Refreshing models…';
+      try {
+        const result = await api(`${route(connection.id)}/models`, { method: 'POST' });
+        if (result?.provider !== connection.config.provider || !Array.isArray(result.models)) {
+          throw new Error('The provider returned an invalid model catalog.');
+        }
+        modelCatalogs.set(connection.id, result);
+        if (isOpen() && refresh.isConnected) onRefresh();
+      } finally {
+        refresh.disabled = false;
+        refresh.textContent = 'Refresh Models';
+      }
+    }));
+    return refresh;
   }
 
   function renderEntry(connection) {
@@ -117,6 +139,13 @@ export function createConnectionsHub(deps) {
       }
     }));
     const controls = element('div', { className: 'form-actions' }, edit, test, element('label', { className: 'hub-toggle' }, toggle, 'Enabled'), remove);
+    if (discoverableProviders.has(cloud?.provider) && editing?.id !== connection.id) {
+      controls.insertBefore(modelRefreshButton(connection, error, () => {
+        selectedKind = 'cloud';
+        editing = connection;
+        render();
+      }), remove);
+    }
     remove.addEventListener('click', () => {
       const confirm = button('Remove connection', 'button danger');
       const cancel = button('Cancel');
@@ -126,6 +155,7 @@ export function createConnectionsHub(deps) {
         confirm.disabled = true;
         try {
           await api(route(connection.id), { method: 'DELETE' });
+          modelCatalogs.delete(connection.id);
           if (editing?.id === connection.id) editing = null;
           await update();
         } finally {
@@ -232,15 +262,55 @@ export function createConnectionsHub(deps) {
         const info = catalog.cloud_presets?.[currentProvider] || {};
         const sameProvider = stored.provider === currentProvider;
         if (!sameProvider) freePlan.checked = false;
-        const modelRow = input('model', 'Model ID', { type: 'text', maxLength: 180, required: true, value: (sameProvider ? stored.model : '') || info.default_model || '' });
-        const choiceBox = Array.isArray(info.models) && info.models.length ? select({ '': 'Choose a model', ...Object.fromEntries(info.models.map((model) => [model, model])) }, '') : null;
-        if (choiceBox) choiceBox.addEventListener('change', () => { if (choiceBox.value) fields.get('model').value = choiceBox.value; });
+        const modelRow = input('model', 'Model ID', { type: 'text', maxLength: 220, required: true,
+          readOnly: currentProvider !== 'custom', value: (sameProvider ? stored.model : '') || info.default_model || '' });
+        const modelInput = fields.get('model');
+        const modelPicker = element('div', { className: 'hub-model-picker' });
+        const catalogNote = element('p', { className: 'dialog-note', role: 'status' });
+        const discoveryError = element('div', { className: 'dialog-error', role: 'alert' });
+        const saved = sameProvider ? editing : null;
+        const renderModelPicker = () => {
+          const discovered = saved ? modelCatalogs.get(saved.id) : null;
+          const stale = discovered?.source === 'stale';
+          const rows = discovered?.models ?? (info.models || []).map((id) => ({ id, label: id }));
+          const models = rows.filter((row) => typeof row?.id === 'string' && row.id);
+          const canSelect = (model) => model.selectable ?? !stale;
+          if (stale && !models.some((model) => model.id === modelInput.value && canSelect(model))) modelInput.value = stored.model || '';
+          const options = models.map((model) => element('option', {
+            value: model.id, disabled: !canSelect(model),
+            textContent: model.label && model.label !== model.id ? `${model.label} · ${model.id}` : model.id
+          }));
+          const controls = [];
+          if (options.length) {
+            const selection = element('select', { disabled: !models.some(canSelect) }, new Option('Choose a model', ''), ...options);
+            selection.value = models.some((model) => model.id === modelInput.value && canSelect(model)) ? modelInput.value : '';
+            selection.addEventListener('change', () => { if (selection.value) modelInput.value = selection.value; });
+            controls.push(field(discovered ? 'Available models' : 'Model preset', selection));
+          }
+          if (saved && discoverableProviders.has(currentProvider)) controls.push(modelRefreshButton(saved, discoveryError, renderModelPicker));
+          const notes = [];
+          const sourceNames = { live: 'Live catalog', cached: 'Cached catalog', stale: 'Last verified catalog', preset: 'Reviewed presets' };
+          if (discovered && Object.hasOwn(sourceNames, discovered.source)) {
+            const checked = discovered.checked_at ? new Date(discovered.checked_at) : null;
+            const time = checked && !Number.isNaN(checked.getTime())
+              ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(checked) : '';
+            notes.push(`${[sourceNames[discovered.source], time].filter(Boolean).join(' · ')}.`);
+          }
+          if (discovered?.note) notes.push(discovered.note);
+          if (stale) notes.push('Refresh again to select models that need current verification.');
+          else if (discovered?.selected_available === false) notes.push('The saved model is unavailable. Choose an available model to change it.');
+          if (!stale && discovered?.recommended) notes.push(`Recommended model ${discovered.recommended}.`);
+          catalogNote.textContent = notes.join(' ');
+          catalogNote.hidden = !notes.length;
+          modelPicker.replaceChildren(...controls);
+        };
+        renderModelPicker();
         dynamic.replaceChildren(
           ...(info.note ? [element('p', { className: 'dialog-note', textContent: info.note })] : []),
           secret('api_key', 'Cloud API key'),
           ...(currentProvider === 'cloudflare' ? [input('account_id', 'Cloudflare account ID', { type: 'text', required: true, value: sameProvider ? stored.account_id : '' })] : []),
           ...(currentProvider === 'custom' ? [input('endpoint', 'OpenAI-compatible base URL', { type: 'password', required: !sameProvider || !editing?.endpoint_hint, autocomplete: 'new-password', placeholder: sameProvider ? editing?.endpoint_hint : 'https://api.example.com/v1' }, sameProvider && editing?.endpoint_hint ? 'Leave blank to keep the saved endpoint.' : undefined)] : []),
-          ...(choiceBox ? [field('Model preset', choiceBox)] : []),
+          modelPicker, catalogNote, discoveryError,
           modelRow,
           input('priority', 'Provider priority', { type: 'number', min: 1, max: 100, required: true, value: stored.priority ?? 10 }, 'Lower numbers are tried first.'),
           element('label', { className: 'hub-toggle' }, freePlan, 'I verified this account and model are eligible for the provider’s free tier.')
@@ -267,7 +337,9 @@ export function createConnectionsHub(deps) {
         config[key] = node.type === 'number' ? Number(value) : value;
       }
       if (freePlan) config.free_plan_confirmed = freePlan.checked;
-      const item = { label: name.value.trim() || (kind === 'cloud' ? cloudProviders[config.provider] : kindNames[kind]), config, enabled: enabled.checked };
+      const label = name.value.trim() || (kind === 'cloud' ? cloudProviders[config.provider] : kindNames[kind]);
+      const candidate = editing && kind === 'cloud' ? Object.fromEntries(Object.entries(config).filter(([key, value]) => value !== stored[key])) : config;
+      const item = { label, enabled: enabled.checked, ...(!editing || Object.keys(candidate).length ? { config: candidate } : {}) };
       const result = editing
         ? await api(route(editing.id), { method: 'PATCH', body: item })
         : await api('/connections', { method: 'POST', body: { ...item, kind } });

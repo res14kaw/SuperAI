@@ -3,7 +3,8 @@
 import asyncio
 import json
 import re
-from typing import Annotated, Literal
+from collections.abc import AsyncIterator, Callable
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -67,13 +68,15 @@ def connection_focus(plan, specs, message):
     return plan.focus == "connections" or (names_tool and not mentions_workspace)
 
 
-async def connected_events(hub, approvals, advertised, step, cancellation=None):
+async def connected_events(hub, approvals, advertised, step, cancellation=None, lock_private=None):
     label = advertised.get((step.connection_id, step.tool))
     if label is None:
         yield "extension_result", {"error": "This action is unavailable in the enabled connections."}
         return
     yield "stage", stage("Connected Extensions", "running", f"Preparing {step.tool.replace('_', ' ')} via {label}.")
     try:
+        if step.tool == "push_pr" and lock_private and lock_private():
+            yield "privacy", {"private_locked": True}
         prepared = await asyncio.to_thread(hub.prepare, step.connection_id, step.tool, step.arguments)
         approved = False
         if prepared.needs_approval:
@@ -91,6 +94,9 @@ async def connected_events(hub, approvals, advertised, step, cancellation=None):
                 yield "stage", stage("Connected Extensions", "skipped", "The external action was declined or expired.")
                 yield "extension_result", {"denied": True, "error": "No approval was granted. Do not repeat this action."}
                 return
+        if step.tool in {"read_email", "send_email", "list_events", "create_reminder"} and lock_private and lock_private():
+            yield "privacy", {"private_locked": True}
+
         def dispatch():
             if cancellation is not None and cancellation.cancelled:
                 return {"error": "Stopped before the connected action started.", "cancelled": True}
@@ -106,18 +112,20 @@ async def connected_events(hub, approvals, advertised, step, cancellation=None):
 
 
 async def swarm_events(ollama, workspace, approvals, hub, model, messages, settings, current_mode, plan, specs,
-                       **controls):
+                       **controls) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     focused = connection_focus(plan, specs, messages[-1]["content"])
     task_instructions = "Approved task scope is the user's request. Use this working plan:\n" + "\n".join(
         f"{index}. {step}" for index, step in enumerate(plan.steps, 1)
     )
-    extension_handler = None
+    extension_handler: Callable[..., AsyncIterator[tuple[str, dict[str, Any]]]] | None = None
     if specs:
         advertised = {(item["connection_id"], item["action"]): item["connection_label"] for item in specs}
 
-        def extension_handler(step):
-            return connected_events(hub, approvals, advertised, step, controls.get("cancellation"))
+        def dispatch_extension(step):
+            return connected_events(hub, approvals, advertised, step, controls.get("cancellation"),
+                                    controls.get("lock_private"))
 
+        extension_handler = dispatch_extension
         task_instructions += ("\n\nEnabled connected tools for this request. For an extension action, populate the exact "
                               "connection_id, tool (action name), and arguments defined below. Use an extension only when "
                               "the user asked for related data or an external action. Keep local information out of unrelated tools.\n"

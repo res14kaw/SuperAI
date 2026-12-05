@@ -4,13 +4,13 @@ import ipaddress
 import re
 import socket
 import time
-from xml.etree import ElementTree
+from xml.etree.ElementTree import ParseError
 
+import httpx
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException
-import httpx
-
+from defusedxml import ElementTree
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_CONTENT_CHARS = 12_000
@@ -97,10 +97,10 @@ def search_web(query, limit=5):
             return sources[:limit]
     try:
         # Bing's public RSS format provides direct links when DuckDuckGo is unavailable.
-        feed = ElementTree.fromstring(_bing_rss(query))
+        feed = ElementTree.fromstring(_bing_rss(query), forbid_dtd=True)
         sources = _search_sources({"href": item.findtext("link"), "title": item.findtext("title"),
                                    "body": item.findtext("description")} for item in feed.findall("./channel/item"))
-    except (ElementTree.ParseError, httpx.HTTPError, ValueError):
+    except (ParseError, httpx.HTTPError, ValueError):
         pass
     if sources:
         return sources[:limit]
@@ -124,12 +124,14 @@ def _search_sources(results):
 
 def _bing_rss(query):
     timeout = httpx.Timeout(14, connect=8)
-    with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as client:
-        with client.stream("GET", "https://www.bing.com/search", params={"q": query, "format": "rss"},
-                           headers={"Accept-Encoding": "identity"}) as response:
-            response.raise_for_status()
-            body, _, _ = _read_body(response, time.monotonic() + 15, _RSS_TYPES)
-            return body
+    with (
+        httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as client,
+        client.stream("GET", "https://www.bing.com/search", params={"q": query, "format": "rss"},
+                      headers={"Accept-Encoding": "identity"}) as response,
+    ):
+        response.raise_for_status()
+        body, _, _ = _read_body(response, time.monotonic() + 15, _RSS_TYPES)
+        return body
 
 
 def _read_body(response, deadline, readable_types):
@@ -170,18 +172,20 @@ def _request(url, hostname, port, deadline):
         dial_url = url.copy_with(host=str(address))
         timeout = httpx.Timeout(min(10.0, remaining), connect=min(5.0, remaining))
         try:
-            with httpx.Client(trust_env=False, follow_redirects=False, http2=False, timeout=timeout) as client:
-                with client.stream("GET", dial_url, headers=headers, extensions={"sni_hostname": hostname}) as response:
-                    if response.status_code in _REDIRECTS:
-                        location = response.headers.get("location", "")
-                        _url_value(location)
-                        try:
-                            return str(url.join(location)), None
-                        except httpx.InvalidURL as exc:
-                            raise ValueError("The website returned an invalid redirect URL.") from exc
-                    if not response.is_success:
-                        raise ValueError(f"The website returned HTTP {response.status_code}.")
-                    return None, _read_body(response, deadline, _HTML_TYPES | _PLAIN_TYPES)
+            with (
+                httpx.Client(trust_env=False, follow_redirects=False, http2=False, timeout=timeout) as client,
+                client.stream("GET", dial_url, headers=headers, extensions={"sni_hostname": hostname}) as response,
+            ):
+                if response.status_code in _REDIRECTS:
+                    location = response.headers.get("location", "")
+                    _url_value(location)
+                    try:
+                        return str(url.join(location)), None
+                    except httpx.InvalidURL as exc:
+                        raise ValueError("The website returned an invalid redirect URL.") from exc
+                if not response.is_success:
+                    raise ValueError(f"The website returned HTTP {response.status_code}.")
+                return None, _read_body(response, deadline, _HTML_TYPES | _PLAIN_TYPES)
         except (httpx.NetworkError, httpx.TimeoutException) as exc:
             last_error = exc
         except httpx.HTTPError as exc:

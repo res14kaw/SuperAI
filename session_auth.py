@@ -5,13 +5,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
-from pathlib import Path
 import re
 import secrets
 import stat
 import threading
 import time
-
+from pathlib import Path
 
 COOKIE_NAME = "superai_session"
 TOKEN_ENV = "SUPERAI_SESSION_TOKEN"
@@ -117,9 +116,9 @@ class SessionAuth:
             self._exchanged[digest] = now + LAUNCH_TTL
             self._sessions = {key: expires for key, expires in self._sessions.items() if expires > now}
             if len(self._sessions) >= MAX_SESSIONS:
-                del self._sessions[min(self._sessions, key=self._sessions.get)]
+                del self._sessions[min(self._sessions, key=self._sessions.__getitem__)]
             cookie = new_launch_token()
-            self._sessions[_digest(cookie)] = now + SESSION_TTL
+            self._sessions[hashlib.sha256(cookie.encode("ascii")).digest()] = now + SESSION_TTL
             return cookie
 
     def valid(self, cookie: str | None) -> bool:

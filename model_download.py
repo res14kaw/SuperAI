@@ -1,17 +1,17 @@
 """Resume the default Ollama model in small ranges on unreliable connections."""
 
-from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import suppress
 import hashlib
 import http.client
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
 import urllib.request
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
+from pathlib import Path
 
 from local_state import STATE_DIR
 

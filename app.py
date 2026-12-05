@@ -6,15 +6,23 @@ import logging
 import os
 import re
 import sqlite3
+import time
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-import time
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import HTTPConnection
@@ -26,8 +34,22 @@ from connections_hub import ConnectionError, ConnectionsHub
 from database import DEFAULT_SETTINGS, Database
 from llm_router import stream_cascade
 from local_state import PROJECT_DIR, STATE_DIR, VOICE_MODEL
-from ollama_client import DEFAULT_MODEL, PRESETS, Ollama, OllamaError, validate_model_name
-from privacy import RedactingLogFilter, SafeStream, SecretRedactor, UNTRUSTED_RULE, decide_routing, quarantine, sensitive_text
+from ollama_client import (
+    DEFAULT_MODEL,
+    PRESETS,
+    Ollama,
+    OllamaError,
+    validate_model_name,
+)
+from privacy import (
+    UNTRUSTED_RULE,
+    RedactingLogFilter,
+    SafeStream,
+    SecretRedactor,
+    decide_routing,
+    quarantine,
+    sensitive_text,
+)
 from rag import MAX_UPLOAD_BYTES, parse_document
 from research import research_events
 from session_auth import COOKIE_NAME, SessionAuth
@@ -247,7 +269,8 @@ def build_prompt(settings, history, message, memory, sources, *, agent, deep_res
     return [{"role": "system", "content": persona}, *reversed(recent), {"role": "user", "content": message}]
 
 
-def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Workspace, connections_factory=ConnectionsHub,
+def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollama, workspace_factory=Workspace,
+               connections_factory=ConnectionsHub,
                *, session_auth=None, cascade_stream=stream_cascade):
     state_dir = Path(state_dir)
 
@@ -284,6 +307,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
             yield
         finally:
             try:
+                application.state.workspace.cancel_all()
+                application.state.activities.stop()
                 await application.state.ollama.close()
             finally:
                 application.state.db.close()
@@ -309,9 +334,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
             return JSONResponse({"detail": "Cross-origin requests are disabled."}, 403)
         if request.url.path.startswith("/api/") and request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse({"detail": "Open the SuperAI app locally to use its API."}, 403)
-        if request.url.path == "/api" or request.url.path.startswith(("/api/", "/ws/")) or request.url.path == "/ws":
-            if not application.state.session_auth.valid(request.cookies.get(COOKIE_NAME)):
-                return JSONResponse(SESSION_REQUIRED, 403, headers={"Cache-Control": "no-store"})
+        protected = request.url.path in {"/api", "/ws"} or request.url.path.startswith(("/api/", "/ws/"))
+        if protected and not application.state.session_auth.valid(request.cookies.get(COOKIE_NAME)):
+            return JSONResponse(SESSION_REQUIRED, 403, headers={"Cache-Control": "no-store"})
         if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
             if request.headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
                 return JSONResponse({"detail": "Open the SuperAI app locally to make changes."}, 403)
@@ -409,7 +434,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
         return application.state.db.list_threads(q[:300])
 
     @application.post("/api/threads", status_code=201)
-    def create_thread(body: Title = Title()):
+    def create_thread(body: Title | None = None):
+        body = body or Title()
         try:
             return application.state.db.create_thread(body.title, body.project_id)
         except sqlite3.IntegrityError as exc:
@@ -505,7 +531,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
         return Response(status_code=204)
 
     @application.post("/api/threads/{identifier}/documents", status_code=201)
-    async def upload_document(identifier: str, file: UploadFile = File(...)):
+    async def upload_document(identifier: str, file: Annotated[UploadFile, File()]):
         thread_or_404(identifier)
         name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1][:240]
         try:
@@ -513,7 +539,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
             if len(data) > MAX_UPLOAD_BYTES:
                 raise HTTPException(413, "Document exceeds the upload size limit.")
             chunks = await asyncio.to_thread(parse_document, name, data)
-            return application.state.db.add_document(identifier, name, chunks)
+            return {**application.state.db.add_document(identifier, name, chunks), "private_locked": True}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         finally:
@@ -578,6 +604,13 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
     def test_connection(identifier: str):
         return connected_call(application.state.connections.test, identifier)
 
+    @application.post("/api/connections/{identifier}/models")
+    def refresh_connection_models(identifier: str):
+        hub = application.state.connections
+        if not connected_call(hub.get, identifier):
+            raise HTTPException(404, "Connection not found.")
+        return connected_call(hub.cloud_models, identifier, refresh=True)
+
     @application.delete("/api/connections/{identifier}", status_code=204)
     def delete_connection(identifier: str):
         hub = application.state.connections
@@ -630,8 +663,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
         return application.state.redactor.data({"path": body.path, **result})
 
     @application.post("/api/workspace/export")
-    def export_workspace(body: WorkspaceExport = WorkspaceExport()):
-        archive = workspace_call(application.state.workspace.export_zip, body.paths)
+    def export_workspace(body: WorkspaceExport | None = None):
+        archive = workspace_call(application.state.workspace.export_zip, body.paths if body else None)
         return Response(archive, media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="SuperAI-workspace.zip"'})
 
@@ -700,7 +733,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
 
     @application.post("/api/threads/{identifier}/chat")
     async def chat(identifier: str, body: Chat):
-        current = thread_or_404(identifier)
+        thread_or_404(identifier)
         config = settings()
         model = validate_model(body.model or config["model"])
         mode = body.routing_mode or config["routing_mode"]
@@ -710,6 +743,20 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
             ollama = application.state.ollama
             hub = application.state.connections
             redactor = application.state.redactor
+            current = thread_or_404(identifier)
+            thread_private = bool(current["private_locked"])
+
+            def lock_thread():
+                nonlocal thread_private
+                if thread_private:
+                    return False
+                db.lock_private_thread(identifier)
+                thread_private = True
+                return True
+
+            private_input = "\n".join((body.message, body.web_query or "", *body.urls))
+            if sensitive_text(private_input, redactor) and lock_thread():
+                yield sse("privacy", {"private_locked": True})
             message = redactor.text(body.message)
             remember = REMEMBER.fullmatch(message) if not (body.agent or body.web_query or body.urls or body.deep_research) else None
             if remember:
@@ -724,7 +771,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
                 if current["title"] == "New chat":
                     db.update_thread(identifier, " ".join(message.split())[:75])
                 yield sse("route", {"provider": "ollama", "label": "Local memory", "model": model,
-                                    "privacy_lock": True, "reason": "Memory is stored locally.", "mode": mode})
+                                    "privacy_lock": True, "private_locked": thread_private,
+                                    "reason": "Memory is stored locally.", "mode": mode})
                 yield sse("token", {"content": confirmation})
                 yield sse("done", {"message": saved})
                 return
@@ -738,9 +786,13 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
                     memory = db.list_memory()
                     legacy_quarantine = bool(current.get("quarantined") or any(
                         item.get("url") for entry in history for item in entry.get("sources", [])))
-                    private_input = "\n".join((body.message, body.web_query or "", *body.urls))
+                    local_documents = bool(db.list_documents(identifier))
+                    if not thread_private and (local_documents or any(
+                        item["role"] == "user" and sensitive_text(item["content"], redactor) for item in history
+                    )) and lock_thread():
+                        yield sse("privacy", {"private_locked": True})
                     decision = decide_routing(mode=mode, message=private_input, redactor=redactor, history=history,
-                        has_documents=bool(db.list_documents(identifier)), has_memory=bool(memory),
+                        has_documents=local_documents, has_memory=bool(memory), private_locked=thread_private,
                         custom_prompt=config["system_prompt"] != DEFAULT_SETTINGS["system_prompt"], agent=body.agent,
                         research=body.deep_research or bool(body.web_query or body.urls), legacy_quarantine=legacy_quarantine)
                     if body.agent:
@@ -751,14 +803,15 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
                         yield sse("stage", stage("File & RAG", "done", summary))
                     web = []
                     query = body.web_query or (body.message if body.deep_research else "")
-                    queries_allowed = bool(query and not sensitive_text(query, redactor) and mode != "offline")
+                    queries_allowed = bool(query and not sensitive_text(query, redactor) and mode != "offline"
+                                           and (not thread_private or body.web_query))
                     urls = [url for url in body.urls if not sensitive_text(url, redactor)] if mode != "offline" else []
                     if (query and not queries_allowed) or len(urls) != len(body.urls):
                         yield sse("warning", {"message": "Offline Vault blocked the web request." if mode == "offline" else
                                               "The privacy firewall withheld a private or credential-bearing web query or URL."})
                     if body.agent and (queries_allowed or urls):
                         yield sse("stage", stage("Web Researcher", "running", "Retrieving requested public sources."))
-                    regular = [asyncio.to_thread(read_url, url) for url in urls]
+                    regular: list[Awaitable[dict | list[dict]]] = [asyncio.to_thread(read_url, url) for url in urls]
                     if queries_allowed and not body.deep_research:
                         regular.insert(0, asyncio.to_thread(search_web, query))
                     for result in await asyncio.gather(*regular, return_exceptions=True):
@@ -815,7 +868,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
 
                     if body.agent and not quarantined:
                         messages = await local_messages(agent=True)
-                        yield sse("route", {**route, "privacy_lock": True, "reason": decision.reason, "mode": mode})
+                        yield sse("route", {**route, "privacy_lock": True, "private_locked": thread_private,
+                                            "reason": decision.reason, "mode": mode})
                         if local_warning:
                             yield sse("warning", {"message": local_warning})
                         specs = []
@@ -831,7 +885,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
                         yield sse("stage", stage("Planner", "done", "Task plan ready."))
                         async for event, payload in swarm_events(ollama, application.state.workspace,
                                 application.state.approvals, hub, model, messages, config, lambda: settings()["mode"], plan, specs,
-                                cancellation=cancellation, redactor=redactor, on_quarantine=lambda: db.quarantine_thread(identifier)):
+                                cancellation=cancellation, redactor=redactor, lock_private=lock_thread,
+                                on_quarantine=lambda: db.quarantine_thread(identifier)):
                             if event == "token":
                                 text = output.push(payload["content"])
                                 if text:
@@ -848,17 +903,25 @@ def create_app(state_dir=STATE_DIR, ollama_factory=Ollama, workspace_factory=Wor
                                 providers = await asyncio.to_thread(hub.cloud_providers)
                             except ConnectionError as exc:
                                 yield sse("warning", {"message": redactor.text(str(exc))})
-                            if providers:
+                            latest = db.get_thread(identifier)
+                            if latest is None:
+                                yield sse("error", {"message": "Conversation not found."})
+                                return
+                            if latest["private_locked"] and lock_thread():
+                                yield sse("privacy", {"private_locked": True})
+                            if providers and not thread_private:
                                 public_config = {**DEFAULT_SETTINGS, "num_ctx": max(8192, requested_context)}
                                 public_messages = build_prompt(public_config, history, message, [], sources, agent=False,
                                                                deep_research=body.deep_research, quarantined=quarantined)
                         async for event, payload in cascade_stream(public_messages, providers, local_tokens, mode=mode,
-                                private=decision.private, allow_cloud=decision.allow_cloud, local_model=model,
+                                private=decision.private or thread_private, allow_cloud=decision.allow_cloud and not thread_private,
+                                local_model=model,
                                 secret_values=redactor.values, temperature=config["temperature"]):
                             if event == "route":
                                 route = payload
-                                yield sse("route", redactor.data({**route, "privacy_lock": decision.private,
-                                                                  "reason": decision.reason, "mode": mode}))
+                                reason = "This private thread stays on Local Ollama." if thread_private else decision.reason
+                                yield sse("route", redactor.data({**route, "privacy_lock": decision.private or thread_private,
+                                                                  "private_locked": thread_private, "reason": reason, "mode": mode}))
                             elif event == "reset":
                                 parts.clear()
                                 output = SafeStream(redactor)

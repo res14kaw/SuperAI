@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import codecs
-from contextlib import contextmanager
-from datetime import datetime, timezone
-from io import BytesIO
 import os
 import re
 import stat
 import tempfile
 import threading
-from pathlib import Path
 import zipfile
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
 
 
 class WorkspaceError(ValueError):
@@ -67,7 +67,7 @@ MAX_VISIBLE_FILES = 500
 MAX_WORKSPACE_ENTRIES = 5000
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
 RUNNABLE_EXTENSIONS = {".py", ".bat", ".cmd"}
-_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$", re.I)
+_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$", re.IGNORECASE)
 _INVALID = re.compile(r'[<>:"|?*\x00-\x1f]')
 
 
@@ -200,7 +200,7 @@ class Workspace:
                     files.append({
                         "path": path,
                         "size": info.st_size,
-                        "modified": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
+                        "modified": datetime.fromtimestamp(info.st_mtime, UTC).isoformat(),
                         "text": text,
                         "runnable": text and Path(path).suffix.casefold() in RUNNABLE_EXTENSIONS,
                     })

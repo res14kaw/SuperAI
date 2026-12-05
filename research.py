@@ -1,11 +1,11 @@
 """Bounded parallel public research using the existing search and URL reader."""
 
 import asyncio
-from itertools import zip_longest
 import re
+from itertools import zip_longest
 from urllib.parse import urlsplit
 
-_QUERY_INSTRUCTIONS = frozenset("about and compare docs documentation explain find from official please research show sources summarize the what with write".split())
+_QUERY_INSTRUCTIONS = frozenset(["about", "and", "compare", "docs", "documentation", "explain", "find", "from", "official", "please", "research", "show", "sources", "summarize", "the", "what", "with", "write"])
 
 
 def _words(text):

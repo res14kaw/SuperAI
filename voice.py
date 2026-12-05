@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import wave
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Lock
 
@@ -18,11 +19,11 @@ _speaking = Lock()
 def transcribe(audio, model_path=VOICE_MODEL):
     from vosk import KaldiRecognizer, Model, SetLogLevel
 
-    try:
-        recording = wave.open(io.BytesIO(audio), "rb")
-    except (wave.Error, EOFError) as exc:
-        raise ValueError("Send a mono 16-bit PCM WAV recording.") from exc
-    with recording:
+    with ExitStack() as stack:
+        try:
+            recording = stack.enter_context(wave.open(io.BytesIO(audio), "rb"))
+        except (wave.Error, EOFError) as exc:
+            raise ValueError("Send a mono 16-bit PCM WAV recording.") from exc
         rate = recording.getframerate()
         if recording.getnchannels() != 1 or recording.getsampwidth() != 2 or not 16000 <= rate <= 48000:
             raise ValueError("Send a mono 16-bit PCM WAV recording between 16 and 48 kHz.")

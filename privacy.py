@@ -1,23 +1,25 @@
 """Local privacy decisions and redaction for persistence, streams, and logs."""
 
-from dataclasses import dataclass
-from html import escape
 import logging
 import re
 import traceback
+from dataclasses import dataclass
+from html import escape
 
+_ASSIGNMENT_LABEL = r'(?:api[_ -]?key|app[_ -]?password|password|secret|access[_ -]?token|superai_session|token)["\']?'
 _SECRET_PATTERNS = (
     r"(?<![\w-])(?:sk-(?:proj-|or-v1-|ant-)?|gsk_|AIza|cf-|ghp_|github_pat_|gho_|xox[baprs]-)[A-Za-z0-9._-]{8,}",
     r"(?i:\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}",
-    r"(?i:\b(?:api[_ -]?key|app[_ -]?password|password|secret|access[_ -]?token|superai_session|token)[\"']?\s*[:=]\s*)"
-    r"(?:\"[^\"\r\n]{4,512}\"|'[^'\r\n]{4,512}'|[A-Za-z0-9._~+/=-]{6,})",
+    (rf"(?i:\b{_ASSIGNMENT_LABEL}\s*[:=]\s*)"
+     r"(?:\"[^\"\r\n]{4,512}\"|'[^'\r\n]{4,512}'|[A-Za-z0-9._~+/=-]{6,})"),
     r"(?i:[?&](?:api[_-]?key|token|key|password|signature)=)[^&#\s]{4,}",
     r"(?i:(?:https://)?(?:hooks\.slack\.com/services/|(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/))[^\s\"'<>]+",
     r"(?i:(?:https://)?api\.telegram\.org/bot)[0-9]+:[A-Za-z0-9_-]{10,}",
 )
 _WORD_TAIL = re.compile(r"[A-Za-z0-9_.~+/:?&=-]+$")
+_LABEL_TAIL = re.compile(rf"(?i:\b(?:(?:api|app|access)[_ -][a-z]{{0,7}}|{_ASSIGNMENT_LABEL}\s*)$)")
 _ASSIGNMENT_TAIL = re.compile(
-    r"(?i:\b(?:api[_ -]?key|app[_ -]?password|password|secret|access[_ -]?token|superai_session|token)[\"']?\s*[:=]\s*"
+    rf"(?i:\b{_ASSIGNMENT_LABEL}\s*[:=]\s*"
     r"(?:\"[^\"\r\n]*|'[^'\r\n]*|[A-Za-z0-9._~+/=-]*)$|\bBearer\s+[^\s]*$)"
 )
 _PRIVATE = re.compile(
@@ -86,6 +88,9 @@ class SafeStream:
         assignment = _ASSIGNMENT_TAIL.search(self.pending)
         if assignment:
             cut = min(cut, assignment.start())
+        label = _LABEL_TAIL.search(self.pending)
+        if label:
+            cut = min(cut, label.start())
         for secret in self.redactor.values:
             start = max(0, len(self.pending) - len(secret) + 1)
             prefix = self.pending.find(secret[0], start, cut)
@@ -147,8 +152,9 @@ class RoutingDecision:
 
 
 def decide_routing(*, mode, message, redactor, history, has_documents, has_memory, custom_prompt, agent,
-                   research=False, legacy_quarantine=False):
+                   research=False, legacy_quarantine=False, private_locked=False):
     flags = (
+        (private_locked, "This private thread stays on Local Ollama."),
         (agent, "Agent tools stay on Local Ollama."),
         (has_documents or has_memory or custom_prompt, "Saved instructions, memory, or local documents stay on this computer."),
         (legacy_quarantine or any(not item.get("cloud_safe") for item in history), "This chat contains local or quarantined history."),

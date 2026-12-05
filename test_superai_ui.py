@@ -1,21 +1,26 @@
 """Run the optional Windows Edge smoke test with local provider fixtures."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
-from io import BytesIO
 import json
-from pathlib import Path
 import secrets
 import socket
+import time
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from http.client import HTTPConnection
+from importlib import import_module
+from io import BytesIO
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-import time
+from typing import cast
 from unittest.mock import patch
-from urllib.request import urlopen
 from zipfile import ZipFile
 
 import uvicorn
+
 from app import create_app
+from connection_providers import ConnectionError as ProviderError
 from llm_router import CloudFailure
 from ollama_client import DEFAULT_MODEL, Ollama
 from session_auth import SessionAuth
@@ -70,9 +75,13 @@ class BrowserOllama:
         if "my uploaded notes" in prompt:
             yield {"message": {"content": "This answer stayed local."}, "done": True}
             return
+        if "published fixture after removal" in prompt:
+            yield {"message": {"content": "This thread stayed local after removal."}, "done": True}
+            return
         answer = "\n\n".join([
             "Browser workspace **fixture**.",
-            FENCE + 'html app.html\n<h1>Live app fixture</h1><button id="fixture-action">Change text</button>\n' + FENCE,
+            "<em>Raw markup fixture</em>",
+            FENCE + 'html app.html\n<h1>Live app fixture</h1><button id="fixture-action" onclick="this.dataset.clicked=true">Change text</button>\n' + FENCE,
             FENCE + 'css style.css\nbody { background: rgb(23, 45, 67); }\n' + FENCE,
             FENCE + 'js app.js\nwindow.addEventListener("load", () => { document.getElementById("fixture-action").onclick = function () { this.textContent="Changed"; }; });\n' + FENCE,
         ])
@@ -80,7 +89,7 @@ class BrowserOllama:
         await asyncio.sleep(.12)
         yield {"message": {"content": answer[35:]}, "done": True}
 
-def authenticate_browser(page, expect, root, bootstrap):
+def authenticate_browser(page, expect, browser_error, root, bootstrap):
     launch_errors = []
 
     def console_handler(message):
@@ -102,7 +111,7 @@ def authenticate_browser(page, expect, root, bootstrap):
             result = exchange.value
             assert result.status == 302 and result.headers.get("location") == "/"
             expect(page.get_by_role("heading", name="What are we making?")).to_be_visible()
-        except Exception:
+        except (browser_error, AssertionError):
             raise AssertionError("The file-origin launcher could not complete its one-time session handoff.") from None
     cookie = next((item for item in page.context.cookies() if item["name"] == "superai_session"), {})
     assert cookie.get("httpOnly") and cookie.get("sameSite") == "Strict" and cookie.get("path") == "/"
@@ -134,12 +143,15 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(dialog.get_by_label("OpenAI-compatible base URL")).to_be_visible()
 
     for provider, label, priority, key in (("groq", "Fixture Groq", "1", "gsk_browser_fixture_groq_key"),
-                                           ("openrouter", "Fixture OpenRouter", "2", "sk-or-v1-browser_fixture_router_key")):
+                                           ("openrouter", "Fixture OpenRouter", "2", "sk-or-v1-browser_fixture_router_key"),
+                                           ("gemini", "Fixture Gemini", "3", "AIza_browser_fixture_gemini_key")):
         providers.select_option(provider)
         dialog.get_by_label("Connection name").fill(label)
         dialog.get_by_label("Cloud API key").fill(key)
         dialog.get_by_label("Provider priority").fill(priority)
         dialog.get_by_text("I verified this account and model", exact=False).click()
+        if provider == "gemini":
+            dialog.get_by_label("Use this provider for cloud inference").uncheck()
         dialog.get_by_role("button", name="Test & Connect").click()
         expect(dialog.get_by_text(f"{label} is connected.")).to_be_visible()
     groq = dialog.locator(".hub-entry").filter(has_text="Fixture Groq")
@@ -149,9 +161,32 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(groq.get_by_label("Enable Fixture Groq")).not_to_be_checked()
     groq.get_by_label("Enable Fixture Groq").check()
     expect(groq.get_by_label("Enable Fixture Groq")).to_be_checked()
+    groq.get_by_role("button", name="Refresh Models", exact=True).click()
+    models = dialog.get_by_label("Available models", exact=True)
+    expect(models.get_by_role("option", name="openai/gpt-oss-20b", exact=True)).to_be_attached()
+    expect(dialog.get_by_text("The saved model is unavailable", exact=False)).to_be_visible()
+    models.select_option("openai/gpt-oss-20b")
+    expect(model).to_have_value("openai/gpt-oss-20b")
+    with page.expect_response(lambda item: "/api/connections/" in item.url and item.request.method == "PATCH") as preference:
+        dialog.get_by_role("button", name="Save changes", exact=True).click()
+    assert preference.value.ok
+    assert preference.value.request.post_data_json["config"] == {"model": "openai/gpt-oss-20b"}
+    expect(dialog.get_by_text("Fixture Groq is connected.")).to_be_visible()
+
+    groq.get_by_role("button", name="Refresh Models", exact=True).click()
+    expect(models.get_by_role("option", name="fixture/groq-preview", exact=True)).to_be_disabled()
+    expect(models.get_by_role("option", name="openai/gpt-oss-20b", exact=True)).to_be_enabled()
+    dialog.get_by_role("button", name="Cancel edit", exact=True).click()
+
+    for label, model_id in (("Fixture Gemini", "gemini-3.8-flash"), ("Fixture OpenRouter", "openrouter/free")):
+        connection = dialog.locator(".hub-entry").filter(has_text=label)
+        connection.get_by_role("button", name="Refresh Models", exact=True).click()
+        expect(models.get_by_role("option", name=model_id, exact=True)).to_be_attached()
+        dialog.get_by_role("button", name="Cancel edit", exact=True).click()
+
     dialog.get_by_role("button", name="Close dialog").click()
     public_vault = page.request.get(root + "/api/connections").json()
-    assert len([item for item in public_vault["connections"] if item["kind"] == "cloud"]) == 2
+    assert len([item for item in public_vault["connections"] if item["kind"] == "cloud"]) == 3
     assert "browser_fixture_groq_key" not in json.dumps(public_vault)
 
     def select_routing(previous, choice, current):
@@ -173,7 +208,9 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     send.click()
     expect(page.locator(".message-routing").get_by_text("OpenRouter", exact=False)).to_be_visible()
     expect(page.locator(".route-fallback")).to_contain_text("Groq Cloud")
-    expect(page.get_by_role("link", name="[1] Primary fixture", exact=True)).to_have_attribute("href", "https://example.com/release")
+    source = page.get_by_role("link", name="[1] Primary fixture", exact=True)
+    expect(source).to_have_attribute("href", "https://example.com/release")
+    expect(source).to_have_attribute("rel", "noopener noreferrer")
     expect(page.locator(".inline-citation").filter(has_text="[1]")).to_have_attribute("href", "https://example.com/release")
     expect(send).to_be_visible()
     expect(page.get_by_text("Partial draft from the first provider", exact=False)).not_to_be_visible()
@@ -181,14 +218,32 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
 
     page.get_by_role("button", name="New chat", exact=True).click()
     select_routing("Auto", "Cloud Turbo", "Turbo")
+    vault_badge = page.get_by_text("Private Vault Thread (Local Locked)", exact=True)
+    expect(vault_badge).not_to_be_visible()
     page.locator("#document-input").set_input_files({"name": "test-notes.txt", "mimeType": "text/plain", "buffer": b"My notes say to keep this local."})
+    expect(send).to_be_disabled()
     expect(page.get_by_text("test-notes.txt", exact=True)).to_be_visible()
+    expect(vault_badge).to_be_visible()
+    expect(research).to_be_disabled()
     draft.fill("Summarize my uploaded notes.")
     send.click()
     expect(page.get_by_text("This answer stayed local.", exact=True)).to_be_visible()
     expect(page.locator(".route-result.private")).to_contain_text("Local Ollama")
     expect(send).to_be_visible()
     assert cloud_calls == ["groq", "openrouter"]
+
+    page.get_by_role("button", name="Remove test-notes.txt", exact=True).click()
+    expect(page.get_by_text("test-notes.txt", exact=True)).not_to_be_visible()
+    page.reload()
+    expect(vault_badge).to_be_visible()
+    expect(research).to_be_disabled()
+    draft.fill("Compare this published fixture after removal.")
+    send.click()
+    expect(page.get_by_text("This thread stayed local after removal.", exact=True)).to_be_visible()
+    expect(send).to_be_visible()
+    assert cloud_calls == ["groq", "openrouter"]
+    page.get_by_role("button", name="New chat", exact=True).click()
+    expect(vault_badge).not_to_be_visible()
 
     select_routing("Turbo", "100% Offline Vault", "Offline")
     for keyboard in (False, True):
@@ -221,6 +276,15 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
         if asset.is_file():
             response = page.request.get(f"{root}/{asset.relative_to(PROJECT_DIR).as_posix()}")
             assert response.status == 200, (asset, response.status)
+            if asset.name == "preview.html":
+                policy = response.headers["content-security-policy"]
+                assert all(value in policy for value in ("frame-ancestors 'self'", "connect-src 'none'", "form-action 'none'"))
+
+    for label, heading in (("Settings", "Settings"), ("Pinned prompts", "Pinned prompts"), ("Long-term memory", "Long-term memory")):
+        page.get_by_role("button", name=label, exact=True).click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+        dialog.get_by_role("button", name="Close dialog", exact=True).click()
 
     page.keyboard.press("Control+e")
     dialog = page.get_by_role("dialog")
@@ -295,7 +359,7 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
     assert not provider_calls
 
     calendar = next(row for row in hub.list() if row["kind"] == "calendar")
-    local_reminder = hub.prepare(calendar["id"], "create_reminder", {"title": "Browser reminder", "text": "Reminder fixture", "at": (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()})
+    local_reminder = hub.prepare(calendar["id"], "create_reminder", {"title": "Browser reminder", "text": "Reminder fixture", "at": (datetime.now(UTC) + timedelta(seconds=2)).isoformat()})
     hub.execute(local_reminder)
     page.wait_for_timeout(2100)
     page.reload()
@@ -318,13 +382,16 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
     page.locator("#message").fill("Make a browser app fixture")
     page.get_by_role("button", name="Send message").click()
     expect(page.get_by_text("Browser workspace fixture.", exact=True)).to_be_visible()
+    expect(page.get_by_text("<em>Raw markup fixture</em>", exact=True)).to_be_visible()
+    assert page.locator(".markdown em").count() == 0
     expect(page.get_by_role("complementary", name="Workbench")).to_be_visible()
     expect(page.locator('#artifact-view iframe')).to_have_attribute('data-preview-state', 'ready')
     iframe = page.frame_locator("#artifact-view iframe")
     expect(iframe.get_by_role("heading", name="Live app fixture")).to_be_visible()
+    assert iframe.get_by_role("button", name="Change text").get_attribute("onclick") is None
     assert iframe.locator("body").evaluate("(node) => getComputedStyle(node).backgroundColor") == "rgb(23, 45, 67)"
     page.get_by_role("button", name="Code Editor", exact=True).click()
-    expect(page.get_by_label("Edit app.html")).to_have_value('<h1>Live app fixture</h1><button id="fixture-action">Change text</button>')
+    expect(page.get_by_label("Edit app.html")).to_have_value('<h1>Live app fixture</h1><button id="fixture-action" onclick="this.dataset.clicked=true">Change text</button>')
     page.get_by_role("button", name="Run artifact", exact=True).click()
     dialog.get_by_role("button", name="Run interactive preview").click()
     expect(dialog).not_to_be_visible()
@@ -393,6 +460,10 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
     page.get_by_role("button", name="Toggle sidebar").click()
     expect(page.get_by_role("button", name="Connections & Extensions")).to_be_visible()
     assert page.locator("body").evaluate("(node) => node.scrollWidth === innerWidth")
+    assert page.evaluate("""() => {
+        const ids = [...document.querySelectorAll('[id]')].map(node => node.id);
+        return ids.length === new Set(ids).size;
+    }""")
     assert not errors, errors
     assert not console, console
     assert not bad_http, bad_http
@@ -401,12 +472,13 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
 
 def main():
     try:
-        from playwright.sync_api import expect, sync_playwright
+        playwright_api = import_module("playwright.sync_api")
     except ImportError as exc:
         raise SystemExit("Install the optional Playwright package to run this browser check.") from exc
 
     provider_calls = []
     cloud_calls = []
+    catalog_calls = []
 
     def execute_provider(kind, action, config, arguments, workspace):
         provider_calls.append((kind, action, arguments))
@@ -425,17 +497,31 @@ def main():
     def read_fixture(url):
         return {"title": "Primary fixture", "url": url, "content": "The Example Project published its release notes."}
 
+    def catalog_fixture(config):
+        provider = config["provider"]
+        catalog_calls.append(provider)
+        if provider == "groq":
+            if catalog_calls.count(provider) > 1:
+                raise ProviderError("The fixture catalog is unavailable.")
+            return "openai/gpt-oss-20b", "fixture/groq-preview"
+        if provider == "gemini":
+            return ("gemini-3.8-flash",)
+        return ("openrouter/free",)
+
     with (TemporaryDirectory(prefix="superai-browser-check-") as directory,
           socket.create_server(("127.0.0.1", 0)) as listener,
           patch("connections_hub.test_provider", verify_provider),
           patch("connections_hub.execute_provider", execute_provider),
           patch("llm_router._stream_provider", cloud_attempt),
+          patch("connection_providers._online_model_ids", catalog_fixture),
           patch("app.search_web", search_fixture), patch("app.read_url", read_fixture)):
         port = listener.getsockname()[1]
         root = f"http://127.0.0.1:{port}"
         local_port = f":{port}".encode("ascii")
         bootstrap = secrets.token_urlsafe(32)
-        application = create_app(Path(directory), ollama_factory=lambda: BrowserOllama(lambda: application.state.connections),
+        # The application accepts a duck-typed local replacement for its Ollama client.
+        fake_ollama_factory = cast(type[Ollama], lambda: BrowserOllama(lambda: application.state.connections))
+        application = create_app(Path(directory), ollama_factory=fake_ollama_factory,
                                  session_auth=SessionAuth(bootstrap, state_dir=Path(directory)))
 
         async def rewrite_scope(scope, receive, send):
@@ -444,6 +530,8 @@ def main():
                                     for key, value in scope["headers"]]
                 if scope["method"] == "PATCH" and scope["path"] == "/api/settings":
                     await asyncio.sleep(.12)
+                if scope["method"] == "POST" and scope["path"].endswith("/documents"):
+                    await asyncio.sleep(.2)
             await application(scope, receive, send)
 
         config = uvicorn.Config(rewrite_scope, host="127.0.0.1", port=port, log_level="warning", access_log=False)
@@ -453,20 +541,21 @@ def main():
         try:
             for _ in range(80):
                 try:
-                    with urlopen(f"{root}/health", timeout=0.5) as health:
-                        if health.status == 200:
+                    with closing(HTTPConnection("127.0.0.1", port, timeout=0.5)) as connection:
+                        connection.request("GET", "/health")
+                        if connection.getresponse().status == 200:
                             break
                 except OSError:
                     time.sleep(.1)
             else:
                 raise RuntimeError("Temporary FastAPI browser fixture did not start")
-            with sync_playwright() as playwright:
+            with playwright_api.sync_playwright() as playwright:
                 browser = playwright.chromium.launch(channel="msedge", headless=True)
                 try:
                     page = browser.new_page(viewport={"width": 1340, "height": 870}, accept_downloads=True)
                     page.set_default_timeout(8000)
-                    authenticate_browser(page, expect, root, bootstrap)
-                    run_test(page, expect, root, application.state.connections, provider_calls, cloud_calls)
+                    authenticate_browser(page, playwright_api.expect, playwright_api.Error, root, bootstrap)
+                    run_test(page, playwright_api.expect, root, application.state.connections, provider_calls, cloud_calls)
                 finally:
                     browser.close()
         finally:

@@ -1,12 +1,12 @@
 """SQLite storage for chats, personal settings, and thread document indexes."""
 
-from contextlib import contextmanager
 import json
-from pathlib import Path
 import re
 import sqlite3
+from collections.abc import Callable
+from contextlib import contextmanager
+from pathlib import Path
 from threading import RLock
-
 
 DEFAULT_SETTINGS = {
     "model": "qwen2.5-coder:7b",
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS threads (
     title TEXT NOT NULL,
     project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
     quarantined INTEGER NOT NULL DEFAULT 0,
+    private_locked INTEGER NOT NULL DEFAULT 0 CHECK (private_locked IN (0,1)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
@@ -85,26 +86,41 @@ CREATE TRIGGER IF NOT EXISTS chunks_delete AFTER DELETE ON chunks BEGIN
     VALUES ('delete', old.id, old.name, old.content);
 END;
 """
-_STOP_WORDS = frozenset("a an and are can could do does for from had has have how i in is it me of on or our please should show tell than that the their them there these they this to up use was were what when where which who will with would you your".split())
+_STOP_WORDS = frozenset(["a", "an", "and", "are", "can", "could", "do", "does", "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "me", "of", "on", "or", "our", "please", "should", "show", "tell", "than", "that", "the", "their", "them", "there", "these", "they", "this", "to", "up", "use", "was", "were", "what", "when", "where", "which", "who", "will", "with", "would", "you", "your"])
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}")
 _UNSET = object()
 
 
+def open_database(path, *, check_same_thread=True):
+    conn = sqlite3.connect(path, timeout=5, check_same_thread=check_same_thread)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA secure_delete = ON")
+    except sqlite3.Error:
+        conn.close()
+        raise
+    return conn
+
+
+def _thread_record(row):
+    return dict(row, private_locked=bool(row["private_locked"]))
+
+
 class Database:
-    def __init__(self, path, *, redact=str):
+    def __init__(self, path, *, redact: Callable[[str], str] = str):
         if str(path) != ":memory:":
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._redact = redact
-        self._connection = sqlite3.connect(path, timeout=10, check_same_thread=False)
+        self._connection = open_database(path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.create_function("casefold", 1, str.casefold, deterministic=True)
         with self._transaction() as conn:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA secure_delete = ON")
             conn.executescript(_SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(threads)")}
@@ -112,6 +128,11 @@ class Database:
                 conn.execute("ALTER TABLE threads ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL")
             if "quarantined" not in columns:
                 conn.execute("ALTER TABLE threads ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0")
+            if "private_locked" not in columns:
+                conn.execute("ALTER TABLE threads ADD COLUMN private_locked INTEGER NOT NULL DEFAULT 0 CHECK (private_locked IN (0,1))")
+                # Earlier versions shared the quarantine flag for public and connected sources.
+                conn.execute("""UPDATE threads SET private_locked=1 WHERE quarantined=1 OR EXISTS
+                    (SELECT 1 FROM documents WHERE thread_id=threads.id)""")
             message_columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
             if "cloud_safe" not in message_columns:
                 conn.execute("ALTER TABLE messages ADD COLUMN cloud_safe INTEGER NOT NULL DEFAULT 0")
@@ -156,7 +177,7 @@ class Database:
         title = self._redact(title)
         with self._transaction() as conn:
             row = conn.execute("INSERT INTO threads(title, project_id) VALUES (?, ?) RETURNING *", (title, project_id))
-            return dict(row.fetchone())
+            return _thread_record(row.fetchone())
 
     def list_threads(self, query=""):
         with self._transaction() as conn:
@@ -168,12 +189,12 @@ class Database:
                    ) ORDER BY updated_at DESC, id DESC""",
                 (query.strip().casefold(),) * 3,
             )
-            return [dict(row) for row in rows]
+            return [_thread_record(row) for row in rows]
 
     def get_thread(self, thread_id):
         with self._transaction() as conn:
             row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
-            return dict(row) if row is not None else None
+            return _thread_record(row) if row is not None else None
 
     def update_thread(self, thread_id, title=None, *, project_id=_UNSET):
         if title is not None:
@@ -186,7 +207,7 @@ class Database:
                    WHERE id = ? RETURNING *""",
                 (title, project_id is not _UNSET, project_id if project_id is not _UNSET else None, thread_id),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _thread_record(row) if row is not None else None
 
     def delete_thread(self, thread_id):
         with self._transaction() as conn:
@@ -195,6 +216,12 @@ class Database:
     def quarantine_thread(self, thread_id):
         with self._transaction() as conn:
             conn.execute("UPDATE threads SET quarantined=1 WHERE id=?", (thread_id,))
+
+    def lock_private_thread(self, thread_id):
+        with self._transaction() as conn:
+            return conn.execute(
+                "UPDATE threads SET private_locked=1 WHERE id=? AND private_locked=0", (thread_id,),
+            ).rowcount == 1
 
     def list_messages(self, thread_id):
         with self._transaction() as conn:
@@ -313,6 +340,7 @@ class Database:
                 "INSERT INTO chunks(document_id,name,chunk_index,content) VALUES (?,?,?,?)",
                 ((row["id"], name, index, content) for index, content in enumerate(chunks)),
             )
+            conn.execute("UPDATE threads SET private_locked=1 WHERE id=?", (thread_id,))
             return dict(row)
 
     def delete_document(self, thread_id, document_id):

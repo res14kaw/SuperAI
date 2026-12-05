@@ -283,6 +283,11 @@ summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sidebar-tools .connections-trigger .icon { color: var(--accent); }
 .sidebar-tools .connections-trigger:hover { background: #203d40; }
 .sidebar-toggle { flex-shrink: 0; }
+.thread-heading-meta { display: grid; min-width: 0; gap: 1px; }
+.thread-vault-badge { display: flex; width: max-content; max-width: 100%; gap: 4px; align-items: center; color: #a8e9cf; font-size: 10px; font-weight: 650; line-height: 1.13; }
+.thread-vault-badge .icon { width: 12px; height: 12px; }
+.thread-vault-badge > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.thread-list button > .thread-vault-icon { margin-left: auto; width: 12px; height: 12px; color: var(--green); }
 .app.sidebar-collapsed { grid-template-columns: 59px minmax(0, 1fr); }
 .app.sidebar-collapsed .sidebar { padding-inline: 10px; }
 .app.sidebar-collapsed .brand { margin: 0 auto 22px; }
@@ -364,6 +369,10 @@ summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hub-toggle { display: inline-flex; width: fit-content; gap: 5px; align-items: center; color: var(--soft); cursor: pointer; font-size: 12px; }
 .hub-toggle input { accent-color: var(--accent-fill); margin: 0 1px; }
 .hub-feedback { color: var(--green) !important; }
+.hub-model-picker { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 5px; }
+.hub-model-picker .field { flex: 1 1 220px; min-width: 0; }
+.hub-model-picker > button { min-height: 34px; }
+.hub-model-picker:empty, .hub-form-fields .dialog-error:empty { display: none; }
 .hub-dialog .dialog-body > .dialog-error { padding: 7px 12px; }
 .hub-loading { padding: 10px 14px; }
 
@@ -427,6 +436,7 @@ summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   #mode-text { display: none; }
   .mode-button { padding-inline: 6px; }
   #artifact-count { display: none; }
+  .thread-vault-badge > span { white-space: normal; overflow-wrap: anywhere; }
 }
 @container (max-width: 355px) {
   .composer-bar :is(.icon-button, .toggle-button) { min-width: 24px; min-height: 26px; padding-inline: 3px; }

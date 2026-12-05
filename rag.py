@@ -1,7 +1,7 @@
 """Decode local uploads and split their text into overlapping search passages."""
 
-from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 import csv
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 from io import BytesIO, StringIO
 from pathlib import PureWindowsPath
 from zipfile import ZipFile
@@ -10,7 +10,6 @@ from docx import Document
 from docx.text.paragraph import Paragraph
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import LimitReachedError
-
 
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 _MAX_TEXT_CHARS = 2_000_000
@@ -24,11 +23,7 @@ _MAX_COLUMNS = 128
 _MAX_SHEET_ROWS = 5000
 _MAX_WORKBOOK_ROWS = 20_000
 _TEXT_SUFFIXES = frozenset(
-    ".txt .md .mdx .markdown .rst .csv .tsv .json .jsonl .ndjson .xml .yml .yaml .toml "
-    ".ini .cfg .conf .properties .log .py .pyw .pyi .js .mjs .cjs .jsx .ts .tsx .vue .svelte "
-    ".html .htm .css .scss .less .svg .mermaid .mmd .sql .sh .bash .bat .cmd .ps1 "
-    ".c .cc .cpp .cxx .h .hh .hpp .cs .java .kt .kts .go .rs .rb .php .swift .lua .pl "
-    ".r .dart .scala .ex .exs .clj .fs .fsx .vb .tex .gradle .mk .cmake .proto .ipynb ".split()
+    [".txt", ".md", ".mdx", ".markdown", ".rst", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".xml", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".log", ".py", ".pyw", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".html", ".htm", ".css", ".scss", ".less", ".svg", ".mermaid", ".mmd", ".sql", ".sh", ".bash", ".bat", ".cmd", ".ps1", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".cs", ".java", ".kt", ".kts", ".go", ".rs", ".rb", ".php", ".swift", ".lua", ".pl", ".r", ".dart", ".scala", ".ex", ".exs", ".clj", ".fs", ".fsx", ".vb", ".tex", ".gradle", ".mk", ".cmake", ".proto", ".ipynb"]
 )
 _TEXT_NAMES = frozenset({"dockerfile", "makefile", "gemfile", "rakefile", "license", "readme", "procfile", ".gitignore"})
 
@@ -96,10 +91,9 @@ def _read_pdf(data):
             page_tree_maximum_entries=4_000,
             xform_maximum_invocations_per_extraction=250,
             jbig2dec_binary=None,
-        ):
-            with PdfReader(BytesIO(data), root_object_recovery_limit=2_000,
-                           xref_stream_maximum_entries=100_000) as reader:
-                return _bounded_join(_pdf_pages(reader))
+        ), PdfReader(BytesIO(data), root_object_recovery_limit=2_000,
+                       xref_stream_maximum_entries=100_000) as reader:
+            return _bounded_join(_pdf_pages(reader))
     except LimitReachedError as exc:
         raise ValueError("The PDF exceeded the local parser's resource limits.") from exc
     except ValueError:

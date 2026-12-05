@@ -1,10 +1,10 @@
 """Create and verify the SuperAI launch shortcut on the Windows desktop."""
 
-from pathlib import Path
 import tempfile
+from pathlib import Path
+from typing import Any
 
 from local_state import PROJECT_DIR
-
 
 SHORTCUT_NAME = "SuperAI.lnk"
 DESCRIPTION = "SuperAI Local AI Workstation"
@@ -17,13 +17,14 @@ def _same_path(value: str, expected: Path) -> bool:
 
 
 def install_shortcut() -> Path:
-    from comtypes import COMError
+    from _ctypes import COMError
+
     from comtypes.client import CreateObject
 
     if not TARGET.is_file() or not ICON.is_file():
         raise RuntimeError("The SuperAI launcher or its desktop icon is missing.")
     try:
-        shell = CreateObject("WScript.Shell", dynamic=True)
+        shell: Any = CreateObject("WScript.Shell", dynamic=True)
         desktop = Path(shell.SpecialFolders.Item("Desktop"))
         if not desktop.is_absolute() or not desktop.is_dir():
             raise RuntimeError("Windows did not report an available desktop folder.")
@@ -34,9 +35,9 @@ def install_shortcut() -> Path:
             if not same_target and current.Description != DESCRIPTION:
                 raise RuntimeError("The desktop already contains a SuperAI shortcut for another launcher.")
             icon_path, separator, icon_index = current.IconLocation.rpartition(",")
-            if same_target and separator and icon_index.strip() == "0" and _same_path(icon_path, ICON):
-                if _same_path(current.WorkingDirectory, PROJECT_DIR) and not current.Arguments:
-                    return destination
+            if (same_target and separator and icon_index.strip() == "0" and _same_path(icon_path, ICON)
+                    and _same_path(current.WorkingDirectory, PROJECT_DIR) and not current.Arguments):
+                return destination
 
         with tempfile.TemporaryDirectory(prefix="superai-shortcut-", dir=desktop) as staging:
             new_path = Path(staging) / SHORTCUT_NAME

@@ -3,8 +3,8 @@
 import asyncio
 import json
 import re
-from collections.abc import Callable
-from typing import Literal
+from collections.abc import AsyncIterator, Callable
+from typing import Any, Literal
 from uuid import uuid4
 
 from json_repair import loads as repair_json
@@ -116,7 +116,8 @@ def operation_preview(workspace, step):
 
 async def coding_events(ollama, workspace, approvals, model, context_messages, settings, current_mode: Callable,
                         *, task_instructions="", extension_handler=None, connection_focus=False,
-                        cancellation=None, redactor=DEFAULT_REDACTOR, on_quarantine=None):
+                        cancellation=None, redactor=DEFAULT_REDACTOR, on_quarantine=None,
+                        lock_private=None) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     instructions = {"role": "system", "content": "\n\n".join(filter(None, (
         CONNECTION_INSTRUCTIONS if connection_focus else AGENT_INSTRUCTIONS, task_instructions, context_messages[0]["content"],
     )))}
@@ -155,12 +156,16 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
                     if event == "extension_result":
                         result = payload
                     else:
-                        yield event, redactor.data(payload)
+                        safe_payload = redactor.data(payload)
+                        if isinstance(safe_payload, dict):
+                            yield event, safe_payload
         elif step.action in {"write", "delete", "run"} and not step.path:
             result = {"error": "Supply a relative path for this action."}
         elif step.action == "run" and runs >= MAX_RUNS:
             break
         else:
+            if lock_private and lock_private():
+                yield "privacy", {"private_locked": True}
             approved = True
             preview = None
             needs_approval = step.action == "delete" or (step.action in {"write", "run"} and current_mode() == "safe")
@@ -190,6 +195,8 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
         if step.action == "extension":
             summary.update(action=step.tool, agent="Connected Extensions")
         result = redactor.data(result)
+        if not isinstance(result, dict):
+            result = {"error": "The tool returned an invalid result."}
         external_read = step.action == "extension" and step.tool in {"read_email", "read_issues", "list_repos", "list_events", "call"}
         if external_read and "error" not in result and not result.get("denied"):
             if on_quarantine is not None:

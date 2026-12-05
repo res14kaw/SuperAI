@@ -1,24 +1,28 @@
 """Windows vault and extension tests using deterministic network fixtures."""
 
-from contextlib import closing
-from dataclasses import replace
-from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import socket
 import sqlite3
-from tempfile import TemporaryDirectory
 import unittest
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from cryptography.fernet import Fernet
 import httpx
+from cryptography.fernet import Fernet
 
-from connection_providers import ConnectionError, ProviderResponse, endpoint, request_http
+from connection_providers import (
+    ConnectionError,
+    ProviderResponse,
+    endpoint,
+    request_http,
+)
 from connections_hub import ConnectionsHub, _dpapi
 from tools import Workspace
-
 
 ICS = b"""BEGIN:VCALENDAR
 VERSION:2.0
@@ -230,7 +234,10 @@ class ConnectionsTests(unittest.TestCase):
             request.assert_not_called()
             self.hub.execute(prepared, approved=True)
         self.assertEqual(request.call_args.kwargs["body"], {"message": "reviewed"})
-        self.assertEqual(self.hub.get(record["id"])["status"], "connected")
+        stored = self.hub.get(record["id"])
+        if stored is None:
+            self.fail("The tested custom connection was not saved.")
+        self.assertEqual(stored["status"], "connected")
 
     def test_slack_discord_and_telegram_never_notify_on_connect_test(self):
         slack = self.hub.save("slack", "Slack test", {"url": "https://hooks.slack.com/services/AAA/BBB/fixtureToken1"}, test=False)
@@ -272,7 +279,7 @@ class ConnectionsTests(unittest.TestCase):
     def test_local_reminders_persist_and_can_be_dismissed(self):
         calendar = self.hub.save("calendar", "Local schedule", {"provider": "local"})
         prepared = self.hub.prepare(calendar["id"], "create_reminder", {"title": "Upcoming", "text": "Local detail",
-                                    "at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()})
+                                    "at": (datetime.now(UTC) + timedelta(days=1)).isoformat()})
         self.assertFalse(prepared.needs_approval)
         reminder = self.hub.execute(prepared)
         self.hub.execute(prepared)
@@ -306,11 +313,12 @@ class PublicTransportTests(unittest.TestCase):
 
         client = httpx.Client
         ip = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 8443))
-        with patch("web_tools.socket.getaddrinfo", return_value=[ip]), patch(
-            "connection_providers.httpx.Client", side_effect=lambda **options: client(transport=httpx.MockTransport(receive), **options)
+        with (
+            patch("web_tools.socket.getaddrinfo", return_value=[ip]),
+            patch("connection_providers.httpx.Client", side_effect=lambda **options: client(transport=httpx.MockTransport(receive), **options)),
+            self.assertRaisesRegex(ConnectionError, "redirected"),
         ):
-            with self.assertRaisesRegex(ConnectionError, "redirected"):
-                request_http("POST", "https://api.example.org:8443/webhook", headers={"Authorization": "Bearer fixture"}, body={"ping": True})
+            request_http("POST", "https://api.example.org:8443/webhook", headers={"Authorization": "Bearer fixture"}, body={"ping": True})
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].url.host, "8.8.8.8")
         self.assertEqual(requests[0].headers["host"], "api.example.org:8443")

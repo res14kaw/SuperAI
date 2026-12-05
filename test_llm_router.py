@@ -1,23 +1,60 @@
 """Cloud routing, free-model validation, and credential boundary tests."""
 
-from contextlib import contextmanager
 import ipaddress
 import json
 import os
+import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import httpx
 
-from connection_providers import CLOUD_PRESETS, ConnectionError, ProviderResponse, validate_cloud_config
+from connection_providers import (
+    CLOUD_PRESETS,
+    ConnectionError,
+    ProviderResponse,
+    cloud_model_catalog,
+    validate_cloud_config,
+)
 from connections_hub import ConnectionsHub
 from llm_router import stream_cascade
 
-
 PUBLIC_MESSAGES = [{"role": "system", "content": "You are SuperAI."}, {"role": "user", "content": "Write a haiku."}]
 ACCOUNT = "a" * 32
+GROQ_FREE_LIMITS = b"""<table><thead><tr><th colspan="4"><button aria-pressed="true">Free Plan Limits</button>
+<button aria-pressed="false">Developer Plan Limits</button></th></tr>
+<tr><th>MODEL ID</th><th>RPM</th><th>RPD</th><th>TPM</th></tr></thead></table><table><tbody>
+<tr><td>openai/gpt-oss-120b</td><td>30</td><td>100</td><td>8K</td></tr>
+<tr><td>openai/gpt-oss-20b</td><td>30</td><td>100</td><td>8K</td></tr>
+<tr><td>fixture/new-free-chat</td><td>30</td><td>100</td><td>8K</td></tr>
+<tr><td>fixture/embedding</td><td>30</td><td>100</td><td>8K</td></tr></tbody></table>"""
+GEMINI_PRICING = b"""## Fixture Free Model {% id="gemini-fixture-free" %}
+{% tab title="Standard" %}
+* Feature
+* Free Tier
+* Paid Tier
+* Input price
+* Free of charge
+* $1.00
+* Output price (including thinking tokens)
+* Free of charge
+* $2.00
+{% /tab %}
+## Fixture Paid Model {% id="gemini-fixture-paid" %}
+{% tab title="Standard" %}
+* Feature
+* Free Tier
+* Paid Tier
+* Input price
+* Free of charge
+* $1.00
+* Output price
+* Not available
+* $2.00
+{% /tab %}
+"""
 
 
 def cloud(provider, priority=10, **changes):
@@ -28,6 +65,21 @@ def cloud(provider, priority=10, **changes):
     if provider == "custom":
         defaults.update(model="public/model", endpoint="https://api.example.org:8443/v1")
     return defaults | changes
+
+
+def fresh_caches(case):
+    case.enterContext(patch.dict("connection_providers._CATALOGS", clear=True))
+    case.enterContext(patch.dict("connection_providers._CATALOG_FAILURES", clear=True))
+
+
+def catalog_config(provider, **changes):
+    record = cloud(provider, **changes)
+    record.pop("id")
+    return validate_cloud_config(record)
+
+
+def catalog_response(value):
+    return ProviderResponse(200, json.dumps(value).encode("utf-8"))
 
 
 async def local_tokens():
@@ -67,6 +119,9 @@ def http_fixture(responder):
 
 
 class RouterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        fresh_caches(self)
+
     async def run_router(self, providers, **changes):
         options = {"mode": "auto", "private": False, "allow_cloud": True, "local_model": "local-text:7b"} | changes
         messages = options.pop("messages", PUBLIC_MESSAGES)
@@ -109,6 +164,26 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested, ["openai/gpt-oss-120b", "openrouter/free"])
         self.assertEqual([body["provider"] for event, body in frames if event == "route"], ["groq", "openrouter", "ollama"])
         self.assertEqual(frames[-1], ("done", {"provider": "ollama", "label": "Local Ollama", "model": "local-text:7b"}))
+
+    async def test_retired_model_retries_a_verified_replacement_before_changing_providers(self):
+        models = []
+
+        def inference(request):
+            model = json.loads(request.content)["model"]
+            models.append(model)
+            if len(models) == 1:
+                body = ResponseBody(b'{"error":{"code":"model_decommissioned","message":"fixture credential"}}')
+                return httpx.Response(400, headers={"content-type": "application/json"}, stream=body)
+            return provider_stream(sse_text("Replacement answer"), b"data: [DONE]\n\n")
+
+        catalog = catalog_response({"data": [{"id": "fixture/new-free-chat"}, {"id": "fixture/paid-only"}]})
+        with http_fixture(inference), patch("connection_providers.request_http", side_effect=[catalog, ProviderResponse(200, GROQ_FREE_LIMITS)]):
+            frames = await self.run_router([cloud("groq", 1), cloud("openrouter", 2)])
+            later = await self.run_router([cloud("groq", 1)])
+        self.assertEqual(models, ["openai/gpt-oss-120b", "fixture/new-free-chat", "fixture/new-free-chat"])
+        self.assertIn("verified free replacement", str(frames))
+        self.assertNotIn("fixture credential", str(frames))
+        self.assertEqual(later[-1][1]["model"], "fixture/new-free-chat")
 
     async def test_private_offline_and_unconfirmed_never_create_http_client(self):
         cases = [
@@ -187,7 +262,7 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             requests.append(request)
             return httpx.Response(307, headers={"location": "https://exfil.example.org/"})
 
-        with http_fixture(response) as (resolve, client):
+        with http_fixture(response) as (resolve, _client):
             frames = await self.run_router([cloud("custom")])
         resolve.assert_called_once_with("api.example.org", 8443)
         self.assertEqual(requests[0].url.host, "8.8.8.8")
@@ -210,6 +285,7 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(os.name == "nt", "Windows DPAPI vault")
 class CloudVaultTests(unittest.TestCase):
     def setUp(self):
+        fresh_caches(self)
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.hub = ConnectionsHub(self.directory)
 
@@ -263,6 +339,71 @@ class CloudVaultTests(unittest.TestCase):
         record = self.save("custom")
         with self.assertRaisesRegex(ConnectionError, "Re-enter"):
             self.hub.save("cloud", "custom", {"endpoint": "https://other.example.org/v1"}, connection_id=record["id"], test=False)
+
+    def test_refresh_and_save_a_new_verified_model_with_the_saved_key(self):
+        saved = self.save("groq")
+        catalog = catalog_response({"data": [{"id": "openai/gpt-oss-20b"}, {"id": "fixture/new-free-chat"},
+                                             {"id": "fixture/paid-only"}, {"id": "fixture/embedding"}]})
+        configuration = {"model": "fixture/new-free-chat"}
+        with self.assertRaisesRegex(ConnectionError, "refresh"):
+            self.hub.save("cloud", "groq", configuration, connection_id=saved["id"], test=False)
+        with patch("connection_providers.request_http", side_effect=[catalog, ProviderResponse(200, GROQ_FREE_LIMITS)]) as request:
+            result = self.hub.cloud_models(saved["id"], refresh=True)
+        self.assertEqual(result["source"], "live")
+        self.assertFalse(result["selected_available"])
+        self.assertEqual(result["recommended"], "openai/gpt-oss-20b")
+        self.assertEqual([item["id"] for item in result["models"]], ["openai/gpt-oss-20b", "fixture/new-free-chat"])
+        self.assertIn("Authorization", request.call_args_list[0].kwargs["headers"])
+        self.assertNotIn("Authorization", request.call_args_list[1].kwargs["headers"])
+        self.assertNotIn("fixture_groq_credential", json.dumps(result))
+        self.assertEqual(self.hub.cloud_models(saved["id"])["source"], "cached")
+        updated = self.hub.save("cloud", "groq", configuration, connection_id=saved["id"], test=False)
+        self.assertEqual(updated["config"]["model"], "fixture/new-free-chat")
+
+    def test_stale_discovery_displays_but_cannot_authorize_new_model_selection(self):
+        saved = self.save("groq")
+        catalog = catalog_response({"data": [{"id": "openai/gpt-oss-20b"}, {"id": "fixture/new-free-chat"}]})
+        with patch("connection_providers.request_http", side_effect=[catalog, ProviderResponse(200, GROQ_FREE_LIMITS)]):
+            self.hub.cloud_models(saved["id"], refresh=True)
+        with patch("connection_providers.request_http", side_effect=ConnectionError("upstream unavailable")):
+            stale = self.hub.cloud_models(saved["id"], refresh=True)
+        self.assertEqual(stale["source"], "stale")
+        self.assertFalse(next(item for item in stale["models"] if item["id"] == "fixture/new-free-chat")["selectable"])
+        with self.assertRaises(ConnectionError):
+            self.hub.save("cloud", "groq", {"model": "fixture/new-free-chat"}, connection_id=saved["id"], test=False)
+
+
+class CatalogMetadataTests(unittest.TestCase):
+    def setUp(self):
+        fresh_caches(self)
+
+    def test_gemini_requires_text_generation_and_both_zero_free_tier_legs(self):
+        models = [{"name": f"models/{name}", "supportedGenerationMethods": ["generateContent"]}
+                  for name in ("gemini-fixture-free", "gemini-fixture-paid", "gemini-undocumented-chat")]
+        catalog = catalog_response({"models": models})
+        with patch("connection_providers.request_http", side_effect=[catalog, ProviderResponse(200, GEMINI_PRICING)]) as request:
+            result = cloud_model_catalog(catalog_config("gemini"), refresh=True)
+        self.assertEqual(result.models, ("gemini-fixture-free",))
+        self.assertIn("x-goog-api-key", request.call_args_list[0].kwargs["headers"])
+        self.assertNotIn("x-goog-api-key", request.call_args_list[1].kwargs["headers"])
+
+    def test_groq_paid_or_unrecognized_table_never_proves_new_free_models(self):
+        catalog = catalog_response({"data": [{"id": "fixture/new-free-chat"}, {"id": "openai/gpt-oss-120b"}]})
+        marked_paid = GROQ_FREE_LIMITS.replace(b'aria-pressed="true">Free Plan', b'aria-pressed="false">Free Plan')
+        with patch("connection_providers.request_http", side_effect=[catalog, ProviderResponse(200, marked_paid)]):
+            result = cloud_model_catalog(catalog_config("groq"), refresh=True)
+        self.assertEqual(result.models, ("openai/gpt-oss-120b",))
+
+    def test_openrouter_requires_explicit_free_variant_zero_prices_and_text(self):
+        text = {"input_modalities": ["text"], "output_modalities": ["text"]}
+        zero = {"prompt": "0", "completion": "0.0"}
+        models = [{"id": "fixture/good:free", "architecture": text, "pricing": zero},
+                  {"id": "fixture/funded", "architecture": text, "pricing": zero},
+                  {"id": "fixture/paid:free", "architecture": text, "pricing": {**zero, "request": "0.1"}},
+                  {"id": "fixture/audio:free", "architecture": {**text, "output_modalities": ["audio"]}, "pricing": zero}]
+        with patch("connection_providers.request_http", return_value=catalog_response({"data": models})):
+            result = cloud_model_catalog(catalog_config("openrouter"), refresh=True)
+        self.assertEqual(result.models, ("openrouter/free", "fixture/good:free"))
 
 
 if __name__ == "__main__":

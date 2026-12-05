@@ -7,23 +7,22 @@ state, the workspace, and permission to read a dedicated Python runtime.
 from __future__ import annotations
 
 import ctypes as ct
-from ctypes import wintypes as wt
 import hashlib
-from contextlib import ExitStack, contextmanager
 import msvcrt
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import ExitStack, contextmanager
+from ctypes import wintypes as wt
+from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
 from tools import cancelled_execution
-
 
 _kernel = ct.WinDLL("kernel32", use_last_error=True, winmode=0x800)
 _userenv = ct.WinDLL("userenv", use_last_error=True, winmode=0x800)
@@ -114,6 +113,8 @@ _create_process = _api(_kernel, "CreateProcessW", wt.BOOL, wt.LPCWSTR, wt.LPWSTR
 _open_token = _api(_advapi, "OpenProcessToken", wt.BOOL, wt.HANDLE, wt.DWORD, ct.POINTER(wt.HANDLE))
 _token_info = _api(_advapi, "GetTokenInformation", wt.BOOL, wt.HANDLE, ct.c_int, _LPVOID,
                     wt.DWORD, ct.POINTER(wt.DWORD))
+_get_process_id = _api(_kernel, "GetProcessId", wt.DWORD, wt.HANDLE)
+_system_directory = _api(_kernel, "GetSystemDirectoryW", wt.UINT, wt.LPWSTR, wt.UINT)
 _resume_thread = _api(_kernel, "ResumeThread", wt.DWORD, wt.HANDLE)
 _wait = _api(_kernel, "WaitForSingleObject", wt.DWORD, wt.HANDLE, wt.DWORD)
 _exit_code = _api(_kernel, "GetExitCodeProcess", wt.BOOL, wt.HANDLE, ct.POINTER(wt.DWORD))
@@ -162,7 +163,10 @@ def _profile_sid(stack: ExitStack):
     string_sid = wt.LPWSTR()
     _check(_string_sid(sid, ct.byref(string_sid)), "ConvertSidToStringSid")
     stack.callback(_local_free, ct.cast(string_sid, _LPVOID))
-    return sid, string_sid.value
+    value = string_sid.value
+    if not value:
+        raise OSError("Windows returned an empty AppContainer SID.")
+    return sid, value
 
 
 def _runtime(root: Path) -> Path:
@@ -224,17 +228,23 @@ def _revoke(system: Path, root: Path, runtime: Path, sid: str) -> None:
 
 
 class _OwnedHandle:
-    def __init__(self, handle, stack: ExitStack):
-        self.value = handle
+    def __init__(self, handle: int, stack: ExitStack):
+        self.value: int | None = handle
         stack.callback(self.close)
 
-    def close(self):
-        if self.value:
-            _close_handle(self.value)
-            self.value = None
+    def close(self) -> bool:
+        if self.value is None:
+            return True
+        if not _close_handle(self.value):
+            return False
+        self.value = None
+        return True
 
     def into_stream(self):
-        descriptor = msvcrt.open_osfhandle(self.value, os.O_RDONLY | os.O_BINARY)
+        handle = self.value
+        if handle is None:
+            raise OSError("The native stream handle is closed.")
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
         self.value = None
         return os.fdopen(descriptor, "rb", buffering=0)
 
@@ -244,17 +254,23 @@ def _pipe(stack: ExitStack, *, inherited_reader: bool):
     write = wt.HANDLE()
     security = _SecurityAttributes(ct.sizeof(_SecurityAttributes), None, True)
     _check(_create_pipe(ct.byref(read), ct.byref(write), ct.byref(security), 0), "CreatePipe")
-    reader = _OwnedHandle(read.value, stack)
-    writer = _OwnedHandle(write.value, stack)
+    read_handle, write_handle = read.value, write.value
+    if read_handle is None or write_handle is None:
+        for handle in (read_handle, write_handle):
+            if handle is not None:
+                _close_handle(handle)
+        raise OSError("Windows returned an incomplete pipe.")
+    reader = _OwnedHandle(read_handle, stack)
+    writer = _OwnedHandle(write_handle, stack)
     private = writer if inherited_reader else reader
     _check(_handle_info(private.value, 1, 0), "SetHandleInformation")
     return reader, writer
 
 
-def _make_job(stack: ExitStack):
+def _make_job(stack: ExitStack) -> _OwnedHandle:
     job = _create_job(None, None)
     _check(job, "CreateJobObject")
-    stack.callback(_close_handle, job)
+    owned = _OwnedHandle(job, stack)
     limits = _ExtendedJobLimits()
     # ACTIVE_PROCESS | PROCESS_MEMORY | JOB_MEMORY | KILL_ON_JOB_CLOSE
     limits.basic.flags = 0x8 | 0x100 | 0x200 | 0x2000
@@ -264,7 +280,7 @@ def _make_job(stack: ExitStack):
     # Deny clipboard access, global atoms, desktop and display changes.
     ui_limits = wt.DWORD(0xFF)
     _check(_set_job(job, 4, ct.byref(ui_limits), ct.sizeof(ui_limits)), "SetInformationJobObject (UI)")
-    return job
+    return owned
 
 
 def _assert_appcontainer(process, sid):
@@ -298,6 +314,26 @@ def _capture(reader, buffer: bytearray, truncated: threading.Event, stop) -> Non
                 truncated.set()
                 stop()
                 return
+
+
+def _taskkill_verified_tree(process_handle, expected_pid: int) -> None:
+    """Last-resort cleanup while the verified AppContainer root handle is pinned."""
+    pid = _get_process_id(process_handle)
+    if pid <= 0 or pid != expected_pid or _wait(process_handle, 0) != 0x102:
+        return
+    directory = ct.create_unicode_buffer(32768)
+    length = _system_directory(directory, len(directory))
+    if length == 0 or length >= len(directory):
+        return
+    taskkill = Path(directory.value) / "taskkill.exe"
+    if not taskkill.is_absolute():
+        return
+    try:
+        subprocess.run([str(taskkill), "/F", "/T", "/PID", str(pid)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+                       close_fds=True, shell=False, check=False, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return  # The pinned process and the job still have stack cleanup.
 
 
 def _launch(executable, command, environment, cwd, sid, timeout, stack: ExitStack, cancellation) -> dict:
@@ -340,16 +376,25 @@ def _launch(executable, command, environment, cwd, sid, timeout, stack: ExitStac
     stdout_write.close()
     stderr_write.close()
     _assert_appcontainer(process.process, sid)
-    _check(_assign_job(job, process.process), "AssignProcessToJobObject")
+    _check(_assign_job(job.value, process.process), "AssignProcessToJobObject")
 
     output, errors = bytearray(), bytearray()
     truncated = threading.Event()
+    termination_lock = threading.Lock()
+
+    def terminate_tree(status):
+        with termination_lock:
+            if job.value is not None and not _terminate_job(job.value, status):
+                # KILL_ON_JOB_CLOSE applies to this same verified process tree.
+                job.close()
+                if _wait(process.process, 200) == 0x102:
+                    _taskkill_verified_tree(process.process, process.pid)
 
     def stop():
-        _terminate_job(job, 1)
+        terminate_tree(1)
 
     def cancel_job():
-        _terminate_job(job, 1223)  # ERROR_CANCELLED
+        terminate_tree(1223)  # ERROR_CANCELLED
 
     # Keep the callback attached until native cleanup begins, before Windows
     # can close and reuse the job handle. No workspace lock is taken by stop.

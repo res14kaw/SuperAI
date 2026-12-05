@@ -1,7 +1,7 @@
 """The local Ollama protocol and the model memory budget."""
 
-import json
 import ctypes
+import json
 import os
 import re
 

@@ -1,18 +1,27 @@
 """Consent-gated text-only cloud inference with local Ollama fallback."""
 
 import asyncio
-from contextlib import aclosing
 import json
 import time
+from collections import deque
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from typing import Any
 
 import httpx
 
 from connection_providers import (
-    CLOUD_FIELDS, CLOUD_PRESETS, ConnectionError, cloud_headers, cloud_url, endpoint, validate_cloud_config,
+    CLOUD_FIELDS,
+    CLOUD_PRESETS,
+    ConnectionError,
+    cloud_headers,
+    cloud_url,
+    endpoint,
+    resolve_cloud_model,
+    validate_cloud_config,
 )
 from privacy import SafeStream, SecretRedactor
 from web_tools import _resolve_public
-
 
 _MODES = frozenset({"auto", "turbo"})
 _TEXT_ROLES = frozenset({"system", "user", "assistant"})
@@ -26,6 +35,10 @@ _LATENCIES = {}
 
 class CloudFailure(RuntimeError):
     """A provider failure described without upstream messages or credentials."""
+
+    def __init__(self, message, *, model_unavailable=False):
+        super().__init__(message)
+        self.model_unavailable = model_unavailable
 
 
 def _public_input(messages, redactor):
@@ -57,7 +70,7 @@ def _ordered_providers(providers, mode):
         if not isinstance(record, dict) or record.get("enabled", True) is not True:
             continue
         try:
-            config = validate_cloud_config({key: record[key] for key in CLOUD_FIELDS & record.keys()})
+            config = validate_cloud_config({key: record[key] for key in CLOUD_FIELDS & record.keys()}, require_eligible=False)
         except (ConnectionError, TypeError):
             continue
         config["id"] = str(record.get("id") or config["provider"])
@@ -74,7 +87,9 @@ def _record_latency(identifier, elapsed):
     _LATENCIES[identifier] = 0.7 * previous + 0.3 * elapsed
 
 
-def _status_failure(status):
+def _status_failure(status, *, model_unavailable=False):
+    if model_unavailable or status in {404, 410}:
+        return CloudFailure("the selected model is unavailable", model_unavailable=True)
     if status == 429:
         return CloudFailure("its rate limit or free quota was reached")
     if status == 402:
@@ -86,6 +101,24 @@ def _status_failure(status):
     if status >= 500:
         return CloudFailure(f"the provider returned HTTP {status}")
     return CloudFailure(f"the request was rejected with HTTP {status}")
+
+
+async def _model_error(response):
+    if response.status_code not in {400, 422}:
+        return False
+    payload = bytearray()
+    async for chunk in response.aiter_raw():
+        if len(payload) + len(chunk) > 8192:
+            return False
+        payload.extend(chunk)
+    try:
+        data = json.loads(payload)
+    except (UnicodeError, ValueError, RecursionError):
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return False
+    return error.get("code") in ("model_decommissioned", "model_not_found", "model_disabled", "model_unavailable", "unsupported_model")
 
 
 def _output_piece(item, native):
@@ -206,15 +239,17 @@ async def _stream_provider(config, messages, temperature):
     for address in addresses[:3]:
         target = url.copy_with(host=str(address))
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(24, connect=4), trust_env=False,
-                                         follow_redirects=False, http2=False) as client:
-                async with client.stream("POST", target, headers=headers, json=payload,
-                                         extensions={"sni_hostname": host}) as response:
-                    if not response.is_success:
-                        raise _status_failure(response.status_code)
-                    async for token in _response_tokens(response, native):
-                        yield token
-                    return
+            async with (
+                httpx.AsyncClient(timeout=httpx.Timeout(24, connect=4), trust_env=False,
+                                  follow_redirects=False, http2=False) as client,
+                client.stream("POST", target, headers=headers, json=payload,
+                              extensions={"sni_hostname": host}) as response,
+            ):
+                if not response.is_success:
+                    raise _status_failure(response.status_code, model_unavailable=await _model_error(response))
+                async for token in _response_tokens(response, native):
+                    yield token
+                return
         except (httpx.ConnectError, httpx.ConnectTimeout):
             continue
         except httpx.TimeoutException:
@@ -225,7 +260,7 @@ async def _stream_provider(config, messages, temperature):
 
 
 async def stream_cascade(messages, providers, local_stream, *, mode, private, allow_cloud, temperature=0.6,
-                         local_model="", secret_values=(), cloud_attempt=None):
+                         local_model="", secret_values=(), cloud_attempt=None) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     """Yield route/token/reset/warning/done events. The caller owns privacy assessment and local prompting."""
     candidates = []
     if private is False and allow_cloud is True and isinstance(mode, str) and mode in _MODES:
@@ -235,7 +270,17 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
     redactor = SecretRedactor(hidden)
     public = _public_input(messages, redactor) if candidates else None
     attempt = cloud_attempt or _stream_provider
-    for candidate in candidates if public is not None else []:
+    pending: deque[tuple[dict[str, Any], str | None]] = deque((candidate, None) for candidate in candidates if public is not None)
+    while pending:
+        candidate, replacement = pending.popleft()
+        selected = replacement or await asyncio.to_thread(resolve_cloud_model, candidate)
+        if selected is None:
+            yield "warning", {"message": "The provider catalog offers no verified free model. Trying the next route."}
+            continue
+        if candidate["model"] != selected:
+            if replacement is None:
+                yield "warning", {"message": "The saved model is unavailable. Trying a verified free model from this provider."}
+            candidate = {**candidate, "model": selected}
         provider = candidate["provider"]
         route = {"provider": provider, "label": CLOUD_PRESETS[provider]["label"], "model": candidate["model"]}
         yield "route", route
@@ -270,7 +315,15 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
                 reason = "the provider timed out"
             else:
                 reason = "its response stream was interrupted"
-            yield "warning", {"message": f"{route['label']} could not finish because {redactor.text(reason)}. Trying the next route."}
+            alternative = None
+            if isinstance(exc, CloudFailure) and exc.model_unavailable and replacement is None:
+                alternative = await asyncio.to_thread(resolve_cloud_model, candidate, replacement_for=selected)
+            if alternative:
+                pending.appendleft((candidate, alternative))
+                next_step = "Trying a verified free replacement."
+            else:
+                next_step = "Trying the next route."
+            yield "warning", {"message": f"{route['label']} could not finish because {redactor.text(reason)}. {next_step}"}
             continue
         if first_token is not None:
             _record_latency(candidate["id"], first_token)

@@ -1,13 +1,7 @@
 """Bounded, capability-specific protocols for SuperAI connections."""
 
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
-from email import policy
-from email.headerregistry import Address
-from email.message import EmailMessage
-from email.parser import BytesParser
 import base64
+import hashlib
 import imaplib
 import ipaddress
 import json
@@ -16,13 +10,22 @@ import smtplib
 import socket
 import ssl
 import time as monotonic_time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from email import policy
+from email.headerregistry import Address
+from email.message import EmailMessage
+from email.parser import BytesParser
+from threading import Lock
 from urllib.parse import quote
 
+import httpx
+import recurring_ical_events
 from bs4 import BeautifulSoup
 from defusedxml import ElementTree
-import httpx
 from icalendar import Calendar
-import recurring_ical_events
 
 from web_tools import _public_url, _resolve_public
 
@@ -58,6 +61,7 @@ _CLOUD_BASES = {
 }
 _DEDICATED_CLOUD_HOSTS = frozenset({"api.groq.com", "generativelanguage.googleapis.com", "openrouter.ai", "api.cloudflare.com",
                                     "api.openai.com", "api.anthropic.com"})
+LIVE_CLOUD_PROVIDERS = frozenset({"groq", "gemini", "openrouter"})
 MAIL_FIELDS = {"provider", "address", "password", "imap_host", "imap_port", "smtp_host", "smtp_port", "smtp_security"}
 CLOUD_FIELDS = {"provider", "api_key", "model", "priority", "account_id", "endpoint", "free_plan_confirmed"}
 CONFIG_FIELDS = {
@@ -73,6 +77,37 @@ _BRANCH = re.compile(r"[A-Za-z0-9]+[A-Za-z0-9_./-]{0,119}\Z")
 _MAX_RESPONSE = 2 * 1024 * 1024
 _CALDAV = "urn:ietf:params:xml:ns:caldav"
 _TLS = ssl.create_default_context()
+_MODEL_ID = re.compile(r"[A-Za-z0-9@][A-Za-z0-9_./:@+-]{0,219}\Z")
+_NON_CHAT_MODEL = re.compile(
+    r"(?:^|[/._:-])(?:guard|safeguard|moderation|embedding|embeddings|rerank|whisper|tts|orpheus|toolcall|"
+    r"audio|live|speech|transcribe|robotics|image)(?:$|[/._:-])",
+    re.IGNORECASE,
+)
+_CATALOG_TTL = 15 * 60
+_CATALOG_STALE = 24 * 60 * 60
+_CATALOG_RETRY = 60
+_CATALOG_LOCK = Lock()
+
+
+@dataclass(frozen=True)
+class CloudModelCatalog:
+    """Free-eligible model IDs and the freshness of their provider evidence."""
+
+    models: tuple[str, ...]
+    source: str
+    checked_at: str | None = None
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class _CatalogEntry:
+    models: tuple[str, ...]
+    checked_at: str
+    checked: float
+
+
+_CATALOGS: dict[str, _CatalogEntry] = {}
+_CATALOG_FAILURES: dict[str, float] = {}
 
 
 def checked_text(value, label, maximum, *, optional=False, multiline=False):
@@ -128,7 +163,7 @@ def email_hostname(value):
     return hostname
 
 
-def validate_cloud_config(config):
+def validate_cloud_config(config, *, require_eligible=True):
     provider = config.get("provider", "")
     if not isinstance(provider, str) or provider not in CLOUD_PRESETS:
         raise ConnectionError("Choose an available cloud provider.")
@@ -139,10 +174,12 @@ def validate_cloud_config(config):
         raise ConnectionError("Enter the cloud API key without spaces or line breaks.")
     preset = CLOUD_PRESETS[provider]
     model = checked_text(config.get("model") or preset["default_model"], "model identifier", 220)
-    if provider != "custom" and model not in preset["models"]:
-        raise ConnectionError("Choose a model shown in this provider's free-tier preset list.")
-    if not re.fullmatch(r"[A-Za-z0-9@][A-Za-z0-9_./:@+-]{0,219}", model) or key in model:
+    if not _MODEL_ID.fullmatch(model) or key in model:
         raise ConnectionError("Enter a valid cloud model identifier.")
+    if provider != "custom" and model not in preset["models"] and (
+        provider not in LIVE_CLOUD_PROVIDERS or (require_eligible and not _cached_model(provider, key, model))
+    ):
+        raise ConnectionError("Choose a free-tier preset or refresh the live model catalog before selecting this model.")
     result = {"provider": provider, "api_key": key, "model": model, "free_plan_confirmed": True,
               "priority": checked_number(config.get("priority", 10), "priority", 1, 100)}
     if provider == "cloudflare":
@@ -185,6 +222,200 @@ def cloud_headers(config, *, probe=False):
             "Accept": "application/json" if probe else "text/event-stream, application/json"}
 
 
+def _catalog_key(provider, key):
+    return hashlib.sha256(f"{provider}\0{key}".encode()).hexdigest()
+
+
+def _cached_model(provider, key, model):
+    cache_key = _catalog_key(provider, key)
+    now = monotonic_time.monotonic()
+    with _CATALOG_LOCK:
+        entry = _CATALOGS.get(cache_key)
+        backoff = _CATALOG_FAILURES.get(cache_key, 0)
+    return bool(entry and backoff <= now and now - entry.checked < _CATALOG_TTL and model in entry.models)
+
+
+def _groq_free_models(page):
+    """Read only the active Free Plan table on Groq's first-party limits page."""
+    html = BeautifulSoup(page, "html.parser")
+    for header in html.find_all("table"):
+        buttons = header.select("thead button")
+        free = next((button for button in buttons if button.get_text(" ", strip=True) == "Free Plan Limits"), None)
+        if free is None:
+            continue
+        selected = free.get("aria-selected") == "true" or free.get("aria-pressed") == "true" or "happy" in (free.get("class") or [])
+        columns = [item.get_text(" ", strip=True).upper() for item in header.select("thead tr:last-child th")]
+        if not selected or not {"MODEL ID", "RPM", "TPM"}.issubset(columns):
+            return None
+        table = header if header.find("tbody") else header.find_next("table")
+        if table is None:
+            return None
+        model_index, request_index, text_index = (columns.index(name) for name in ("MODEL ID", "RPM", "TPM"))
+        models = set()
+        found_rows = False
+        for row in table.select("tbody tr"):
+            cells = [cell.get_text(" ", strip=True) for cell in row.find_all("td", recursive=False)]
+            if len(cells) != len(columns):
+                continue
+            model = cells[model_index]
+            found_rows |= bool(_MODEL_ID.fullmatch(model))
+            has_quota = all(re.fullmatch(r"[1-9][0-9,]*(?:\.[0-9]+)?[KMB]?", cells[index], re.IGNORECASE)
+                            for index in (request_index, text_index))
+            if has_quota and _MODEL_ID.fullmatch(model) and not _NON_CHAT_MODEL.search(model):
+                models.add(model)
+        return models if found_rows else None
+    return None
+
+
+def _gemini_free_models(document):
+    """Require explicit free input and output pricing in a Standard model table."""
+    found = set()
+    recognized = False
+    for section in re.split(r"(?m)^##\s+", document):
+        tagged = re.search(r'^.*?\{\%\s*id="(gemini-[A-Za-z0-9.-]+)"', section)
+        if tagged is None:
+            continue
+        model = tagged.group(1)
+        standard = re.search(r'\{\%\s*tab title="Standard"\s*\%\}(.*?)\{\%\s*/tab\s*\%\}', section, re.DOTALL)
+        if standard is None:
+            continue
+        table = standard.group(1)
+        if not re.search(r"(?m)^\s*\* Free Tier\s*$", table):
+            continue
+        recognized = True
+        input_free = re.search(r"(?im)^[ \t]*\* Input price[^\r\n]*\r?\n[ \t]*\* Free of charge[ \t]*$", table)
+        output_free = re.search(r"(?im)^[ \t]*\* Output price[^\r\n]*\r?\n[ \t]*\* Free of charge[ \t]*$", table)
+        preamble = section[:standard.start()]
+        deprecated = re.search(r"(?i)\b(?:is\s+deprecated|has\s+been\s+deprecated|will\s+be\s+shut\s+down|automatically\s+route)\b", preamble)
+        if input_free and output_free and not deprecated:
+            found.add(model)
+    return found if recognized else None
+
+
+def _openrouter_free_model(row, model):
+    if not model.endswith(":free") or _NON_CHAT_MODEL.search(model):
+        return False
+    pricing = row.get("pricing")
+    architecture = row.get("architecture")
+    if not isinstance(pricing, dict) or not {"prompt", "completion"}.issubset(pricing):
+        return False
+    if not isinstance(architecture, dict) or not all(isinstance(architecture.get(key), list) and "text" in architecture[key]
+            for key in ("input_modalities", "output_modalities")):
+        return False
+    try:
+        return all(Decimal(str(cost)).is_zero() for cost in pricing.values())
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def _read_free_documentation(provider):
+    try:
+        response = request_http("GET", CLOUD_PRESETS[provider]["website"], headers={
+            "Accept": "text/html" if provider == "groq" else "text/markdown",
+        })
+        if provider == "groq":
+            return _groq_free_models(response.body)
+        return _gemini_free_models(response.body.decode("utf-8"))
+    except (ConnectionError, UnicodeError):
+        # Vendor documentation may change without warning. Do not infer new free models from catalog rows alone.
+        return None
+
+
+def _online_model_ids(config):
+    provider = config["provider"]
+    uri = ("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000" if provider == "gemini"
+           else f"{_CLOUD_BASES[provider]}/models")
+    data = request_http("GET", uri, headers=cloud_headers(config, probe=True)).json()
+    key = "models" if provider == "gemini" else "data"
+    rows = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise ConnectionError("The cloud model catalog did not return usable model records.")
+    verified = _read_free_documentation(provider) if provider in {"groq", "gemini"} else None
+    presets = CLOUD_PRESETS[provider]["models"]
+    free_ids = set(presets) if verified is None else verified
+    available = {"openrouter/free"} if provider == "openrouter" else set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("active") is False:
+            continue
+        field = row.get("name") if provider == "gemini" else row.get("id")
+        if not isinstance(field, str):
+            continue
+        model = field.removeprefix("models/") if provider == "gemini" else field
+        if not _MODEL_ID.fullmatch(model) or config["api_key"] in model or _NON_CHAT_MODEL.search(model):
+            continue
+        if provider == "gemini":
+            methods = row.get("supportedGenerationMethods")
+            if not isinstance(methods, list) or "generateContent" not in methods:
+                continue
+        eligible = _openrouter_free_model(row, model) if provider == "openrouter" else model in free_ids
+        if eligible:
+            available.add(model)
+    ranked = sorted(available, key=lambda model: (presets.index(model) if model in presets else len(presets), model))
+    return tuple(ranked[:60])
+
+
+def cloud_model_catalog(config, *, refresh=False, allow_network=True):
+    """Discover public model metadata without sending a prompt or performing inference."""
+    provider = config["provider"]
+    presets = CLOUD_PRESETS[provider]["models"] or (config["model"],)
+    if provider not in LIVE_CLOUD_PROVIDERS:
+        return CloudModelCatalog(tuple(presets), "preset", note="This connection uses configured model IDs.")
+    cache_key = _catalog_key(provider, config["api_key"])
+    version = monotonic_time.monotonic()
+    with _CATALOG_LOCK:
+        cached = _CATALOGS.get(cache_key)
+        rate_limited = _CATALOG_FAILURES.get(cache_key, 0) > version
+    if cached is not None and version - cached.checked < _CATALOG_TTL and not refresh and not rate_limited:
+        return CloudModelCatalog(cached.models, "cached", cached.checked_at)
+    if allow_network and (refresh or not rate_limited):
+        try:
+            models = _online_model_ids(config)
+        except ConnectionError:
+            with _CATALOG_LOCK:
+                if len(_CATALOG_FAILURES) >= 64:
+                    _CATALOG_FAILURES.pop(next(iter(_CATALOG_FAILURES)))
+                _CATALOG_FAILURES[cache_key] = monotonic_time.monotonic() + _CATALOG_RETRY
+                cached = _CATALOGS.get(cache_key)
+        else:
+            now = monotonic_time.monotonic()
+            entry = _CatalogEntry(models, datetime.now(UTC).isoformat(timespec="seconds"), now)
+            with _CATALOG_LOCK:
+                if len(_CATALOGS) >= 64:
+                    _CATALOGS.pop(next(iter(_CATALOGS)))
+                _CATALOGS[cache_key] = entry
+                _CATALOG_FAILURES.pop(cache_key, None)
+            note = "The saved key currently reports no verified free-tier models." if not models else ""
+            return CloudModelCatalog(models, "live", entry.checked_at, note)
+    if cached is not None and version - cached.checked < _CATALOG_STALE:
+        return CloudModelCatalog(cached.models, "stale", cached.checked_at,
+                                 "The live catalog is unavailable. Newly discovered IDs require a fresh verification.")
+    return CloudModelCatalog(tuple(presets), "preset", note="Showing reviewed presets until the live catalog is available.")
+
+
+def resolve_cloud_model(config, *, replacement_for=None):
+    """Resolve a saved preference to a verified model without rewriting the connection."""
+    provider = config["provider"]
+    selected = config["model"]
+    if provider not in LIVE_CLOUD_PROVIDERS:
+        return selected if replacement_for is None else None
+    cached = cloud_model_catalog(config, allow_network=False)
+    if replacement_for is not None:
+        catalog = cloud_model_catalog(config, refresh=True)
+    elif cached.source in {"live", "cached"} or selected in CLOUD_PRESETS[provider]["models"]:
+        catalog = cached
+    else:
+        catalog = cloud_model_catalog(config)
+    available = catalog.models
+    if catalog.source in {"stale", "preset"}:
+        presets = CLOUD_PRESETS[provider]["models"]
+        available = tuple(model for model in available if model in presets)
+        if not available:
+            available = presets
+    if replacement_for is None and selected in available:
+        return selected
+    return next((model for model in available if model != replacement_for), None)
+
+
 def cloud_test(config):
     provider = config["provider"]
     response = request_http("GET", cloud_url(config, probe=True), headers=cloud_headers(config, probe=True),
@@ -212,11 +443,11 @@ def cloud_test(config):
     return "connected", "API key and read-only check verified. Free-tier usage depends on the provider account settings."
 
 
-def validate_config(kind, config):
+def validate_config(kind, config, *, require_eligible=True):
     if kind not in CONFIG_FIELDS or not isinstance(config, dict) or config.keys() - CONFIG_FIELDS[kind]:
         raise ConnectionError("The connection settings include an unsupported field.")
     if kind == "cloud":
-        return validate_cloud_config(config)
+        return validate_cloud_config(config, require_eligible=require_eligible)
     if kind == "email":
         provider = config.get("provider", "gmail")
         if provider not in {*EMAIL_PRESETS, "custom"}:
@@ -320,26 +551,28 @@ def request_http(method, value, *, headers=None, body=None, content=None, allowe
     for address in addresses[:3]:
         dial_target = url.copy_with(host=str(address))
         try:
-            with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False, http2=False) as client:
-                with client.stream(method, dial_target, headers=outgoing, json=body, content=content,
-                                   extensions={"sni_hostname": host}) as response:
-                    status = response.status_code
-                    if 300 <= status < 400:
-                        raise ConnectionError("The integration endpoint redirected. Save its final HTTPS URL explicitly.")
-                    if not response.is_success and status not in allowed:
-                        raise ConnectionError(f"The provider returned HTTP {status}.")
-                    if not response.is_success or method == "HEAD":
-                        return ProviderResponse(status, b"")
-                    if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
-                        raise ConnectionError("The provider returned an unsupported compressed response.")
-                    data = bytearray()
-                    for chunk in response.iter_raw():
-                        if monotonic_time.monotonic() > deadline:
-                            raise ConnectionError("The provider response took too long to read.")
-                        if len(data) + len(chunk) > max_size:
-                            raise ConnectionError("The provider response exceeded the local size limit.")
-                        data.extend(chunk)
-                    return ProviderResponse(status, bytes(data))
+            with (
+                httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False, http2=False) as client,
+                client.stream(method, dial_target, headers=outgoing, json=body, content=content,
+                              extensions={"sni_hostname": host}) as response,
+            ):
+                status = response.status_code
+                if 300 <= status < 400:
+                    raise ConnectionError("The integration endpoint redirected. Save its final HTTPS URL explicitly.")
+                if not response.is_success and status not in allowed:
+                    raise ConnectionError(f"The provider returned HTTP {status}.")
+                if not response.is_success or method == "HEAD":
+                    return ProviderResponse(status, b"")
+                if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
+                    raise ConnectionError("The provider returned an unsupported compressed response.")
+                data = bytearray()
+                for chunk in response.iter_raw():
+                    if monotonic_time.monotonic() > deadline:
+                        raise ConnectionError("The provider response took too long to read.")
+                    if len(data) + len(chunk) > max_size:
+                        raise ConnectionError("The provider response exceeded the local size limit.")
+                    data.extend(chunk)
+                return ProviderResponse(status, bytes(data))
         except (httpx.ConnectError, httpx.ConnectTimeout):
             continue
         except (httpx.HTTPError, UnicodeError) as exc:
@@ -444,13 +677,13 @@ def _mail_read(config, args):
     with _imap_session(config) as client:
         if client.select("INBOX", readonly=True)[0] != "OK":
             raise ConnectionError("The provider could not open the inbox in read-only mode.")
-        status, data = client.uid("SEARCH", None, "ALL")
+        status, data = client.uid("SEARCH", "ALL")
         if status != "OK" or not data or not isinstance(data[0], bytes):
             raise ConnectionError("The inbox did not return message IDs.")
         for uid in reversed(data[0].split()[-args["limit"]:]):
             if not uid.isdigit():
                 continue
-            status, records = client.uid("FETCH", uid, "(BODY.PEEK[]<0.30000>)")
+            status, records = client.uid("FETCH", uid.decode("ascii"), "(BODY.PEEK[]<0.30000>)")
             if status != "OK" or not isinstance(records, list):
                 continue
             raw = next((record[1] for record in records if isinstance(record, tuple) and isinstance(record[1], bytes)), b"")
@@ -458,7 +691,8 @@ def _mail_read(config, args):
             part = message.get_body(preferencelist=("plain", "html"))
             body = ""
             if part is not None:
-                decoded = part.get_payload(decode=True) or b""
+                payload = part.get_payload(decode=True)
+                decoded = payload if isinstance(payload, bytes) else b""
                 try:
                     body = decoded.decode(part.get_content_charset() or "utf-8", errors="replace")
                 except LookupError:
@@ -561,11 +795,11 @@ def parse_datetime(value, label):
         raise ConnectionError(f"Enter {label} in ISO 8601 with a timezone, for example 2027-01-02T09:00:00+08:00.") from exc
     if result.tzinfo is None or not 1900 <= result.year <= 2100:
         raise ConnectionError(f"Enter {label} in ISO 8601 with a timezone.")
-    return result.astimezone(timezone.utc)
+    return result.astimezone(UTC)
 
 
 def calendar_window(args):
-    start = parse_datetime(args["start"], "start date") if args.get("start") else datetime.now(timezone.utc)
+    start = parse_datetime(args["start"], "start date") if args.get("start") else datetime.now(UTC)
     end = parse_datetime(args["end"], "end date") if args.get("end") else start + timedelta(days=30)
     if not start < end <= start + timedelta(days=366):
         raise ConnectionError("Choose a calendar range of up to 366 days, with its end after its start.")
@@ -585,13 +819,13 @@ def _calendar_data(config, workspace, start, end):
         return [request_http("GET", config["url"], headers={"Accept": "text/calendar, application/octet-stream"}).body]
     headers = {"Depth": "1", "Content-Type": "application/xml; charset=utf-8", "Accept": "application/xml"}
     if config.get("username"):
-        encoded = base64.b64encode(f"{config['username']}:{config['password']}".encode("utf-8")).decode("ascii")
+        encoded = base64.b64encode(f"{config['username']}:{config['password']}".encode()).decode("ascii")
         headers["Authorization"] = f"Basic {encoded}"
     start_value, end_value = (value.strftime("%Y%m%dT%H%M%SZ") for value in (start, end))
     report = (f'<c:calendar-query xmlns:d="DAV:" xmlns:c="{_CALDAV}"><d:prop><c:calendar-data/></d:prop>'
               '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
               f'<c:time-range start="{start_value}" end="{end_value}"/>'
-              '</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>').encode("utf-8")
+              '</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>').encode()
     payload = request_http("REPORT", config["url"], headers=headers, content=report).body
     try:
         root = ElementTree.fromstring(payload, forbid_dtd=True)
@@ -604,7 +838,7 @@ def _calendar_data(config, workspace, start, end):
 
 def _ical_date(value):
     if isinstance(value, datetime):
-        return value.astimezone(timezone.utc).isoformat()
+        return value.astimezone(UTC).isoformat()
     if isinstance(value, date):
         return value.isoformat()
     return None

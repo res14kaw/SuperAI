@@ -1,0 +1,8 @@
+{
+  "include": ["."],
+  "exclude": [".venv", "**/__pycache__", "private-backups", "superai_workspace"],
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "basic"
+}

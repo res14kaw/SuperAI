@@ -1,20 +1,28 @@
 """Regression checks for one-use local sessions and the native stop switch."""
 
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
-from ctypes import wintypes
 import json
 import os
-from pathlib import Path
+import socket
 import subprocess
 import sys
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time
-import unittest
 from unittest.mock import patch
 
-from session_auth import LAUNCH_TTL, TOKEN_ENV, SessionAuth, authorize_launch, new_launch_token
+from session_auth import (
+    LAUNCH_TTL,
+    TOKEN_ENV,
+    SessionAuth,
+    authorize_launch,
+    new_launch_token,
+)
 from tools import ExecutionCancellation, Workspace, WorkspaceError
+from windows_backend import verified_backend
 
 
 class LocalSessionTests(unittest.TestCase):
@@ -79,7 +87,7 @@ print(json.dumps(outcomes))
 
         def run_worker(_):
             process = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, encoding="utf-8",
-                                     creationflags=subprocess.CREATE_NO_WINDOW, timeout=60)
+                                     creationflags=subprocess.CREATE_NO_WINDOW, timeout=60, check=False)
             self.assertEqual(process.returncode, 0, process.stderr)
             return json.loads(process.stdout)
 
@@ -91,6 +99,36 @@ print(json.dumps(outcomes))
                 self.assertEqual(outcome["stdout"].strip(), "booted")
 
     def test_stop_terminates_job_tree_and_next_run_succeeds(self):
+        self._check_tree_stop()
+
+    def test_job_close_stops_the_tree_when_explicit_termination_fails(self):
+        with patch("sandbox._terminate_job", return_value=False):
+            self._check_tree_stop()
+
+    def test_taskkill_fallback_targets_the_verified_tree(self):
+        import sandbox
+
+        jobs = set()
+        close_native = sandbox._close_handle
+        fallback = sandbox._taskkill_verified_tree
+
+        def refuse_job_stop(handle, _exit_code):
+            jobs.add(handle)
+            return False
+
+        def hold_job(handle):
+            value = handle.value if isinstance(handle, ctypes.c_void_p) else handle
+            if value in jobs and taskkill.call_count == 0:
+                return False
+            return close_native(handle)
+
+        with (patch("sandbox._terminate_job", side_effect=refuse_job_stop),
+              patch("sandbox._close_handle", side_effect=hold_job),
+              patch("sandbox._taskkill_verified_tree", wraps=fallback) as taskkill):
+            self._check_tree_stop(limit=3.5)
+            self.assertEqual(taskkill.call_count, 1)
+
+    def _check_tree_stop(self, limit=0.5):
         with TemporaryDirectory() as name:
             workspace = Workspace(Path(name) / "workspace")
             workspace.write("child.py", "from pathlib import Path\nimport os, time\n"
@@ -126,7 +164,7 @@ print(json.dumps(outcomes))
                     try:
                         started = monotonic()
                         self.assertEqual(workspace.cancel_all(), 1)
-                        self.assertLess(monotonic() - started, 0.5)
+                        self.assertLess(monotonic() - started, limit)
                         self.assertEqual(windows.WaitForSingleObject(handle, 1000), 0)
                         self.assertTrue(future.result(timeout=3)["cancelled"])
                     finally:
@@ -149,6 +187,85 @@ print(json.dumps(outcomes))
             self.assertFalse((workspace.root / "cancelled.py").exists())
             with self.assertRaises(WorkspaceError):
                 workspace.run("cancelled.py", timeout=31)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows native listener ownership test")
+class BackendOwnershipTests(unittest.TestCase):
+    def test_unrelated_listener_remains_untouched(self):
+        with TemporaryDirectory() as directory, socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with self.assertRaisesRegex(RuntimeError, "left running"), verified_backend(
+                Path(directory), Path.cwd(), port, {Path(sys.executable).resolve()}
+            ):
+                self.fail("Unexpected process ownership")
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                connected, _ = listener.accept()
+                connected.close()
+
+    def test_verified_listener_can_stop_gracefully_or_recover_when_stale(self):
+        code = """
+from pathlib import Path
+import socket
+import sys
+from time import sleep
+from windows_backend import shutdown_event, wait, write_identity
+
+state = Path(sys.argv[1])
+with socket.socket() as listener, shutdown_event() as (name, shutdown):
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    write_identity(state, Path.cwd(), 'fixture', name, False)
+    (state / 'ready').write_text(str(listener.getsockname()[1]), encoding='utf-8')
+    if sys.argv[2] == 'responsive':
+        wait(shutdown, 20_000)
+    else:
+        sleep(20)
+"""
+        allowed = {Path(sys.executable).resolve(), Path(getattr(sys, "_base_executable", sys.executable)).resolve()}
+        for responsive in (True, False):
+            with self.subTest(responsive=responsive), TemporaryDirectory() as directory:
+                state = Path(directory)
+                process = subprocess.Popen(
+                    [sys.executable, "-c", code, directory, "responsive" if responsive else "stale"],
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                try:
+                    address = state / "ready"
+                    deadline = monotonic() + 6
+                    port = 0
+                    while monotonic() < deadline and process.poll() is None:
+                        try:
+                            value = address.read_text(encoding="utf-8")
+                        except FileNotFoundError:
+                            sleep(0.02)
+                            continue
+                        if value.isdecimal():
+                            port = int(value)
+                            break
+                    self.assertGreater(port, 0)
+                    with verified_backend(state, Path.cwd(), port, allowed) as backend:
+                        if responsive:
+                            self.assertTrue(backend.request_exit(3000))
+                        else:
+                            identity_file = state / "server-identity.json"
+                            original = identity_file.read_text(encoding="utf-8")
+                            tampered = json.loads(original)
+                            tampered["creation_time"] += 1
+                            identity_file.write_text(json.dumps(tampered), encoding="utf-8")
+                            with self.assertRaisesRegex(RuntimeError, "left running"), verified_backend(
+                                state, Path.cwd(), port, allowed
+                            ):
+                                self.fail("An incorrect creation time verified")
+                            identity_file.write_text(original, encoding="utf-8")
+                            self.assertFalse(backend.request_exit(100))
+                            self.assertTrue(backend.terminate_stale())
+                    self.assertEqual(process.wait(timeout=3), 0 if responsive else 1)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=3)
 
 
 if __name__ == "__main__":

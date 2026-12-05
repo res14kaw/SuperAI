@@ -1,29 +1,39 @@
 """Provision and launch SuperAI and its Ollama backend on Windows."""
 
 import argparse
-from contextlib import contextmanager
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 from local_state import APP_URL, PROJECT_DIR, STATE_DIR, VOICE_MODEL, VOICE_MODEL_NAME
 from model_download import DEFAULT_MODEL, model_progress, stage_default_blob
 from session_auth import TOKEN_ENV, authorize_launch, new_launch_token
+from windows_backend import (
+    listeners,
+    remove_identity,
+    shutdown_event,
+    verified_backend,
+    wait,
+    write_identity,
+)
 
 OLLAMA_URL = "http://127.0.0.1:11434"
+APP_PORT = 8000
 VOICE_URL = f"https://alphacephei.com/vosk/models/{VOICE_MODEL_NAME}.zip"
 VOICE_SHA256 = "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -89,7 +99,7 @@ def launcher_lock(name, wait_milliseconds):
 def _pip(*args, quiet=False):
     output = subprocess.DEVNULL if quiet else None
     return subprocess.run([sys.executable, "-m", "pip", "--disable-pip-version-check", *args],
-                          cwd=PROJECT_DIR, stdout=output, stderr=output).returncode == 0
+                          cwd=PROJECT_DIR, stdout=output, stderr=output, check=False).returncode == 0
 
 
 def _dependencies_work():
@@ -99,7 +109,7 @@ def _dependencies_work():
         "import bs4, comtypes, cryptography, ddgs, defusedxml, docx, fastapi, httpx, icalendar, "
         "json_repair, openpyxl, pypdf, python_multipart, recurring_ical_events, uvicorn, vosk"
     )
-    return subprocess.run([sys.executable, "-c", imports], cwd=PROJECT_DIR).returncode == 0
+    return subprocess.run([sys.executable, "-c", imports], cwd=PROJECT_DIR, check=False).returncode == 0
 
 
 def _cache_wheels(requirements, wheelhouse):
@@ -274,19 +284,102 @@ def _secure_server(health):
     return health.get("app") == "SuperAI" and health.get("session_auth") is True
 
 
-def start_server(launch_token):
-    health = get_json(APP_URL + "/health")
-    if _secure_server(health):
+def _build_identity():
+    digest = hashlib.sha256()
+    for path in sorted(PROJECT_DIR.glob("*.py")) + [PROJECT_DIR / "requirements.txt"]:
+        if not path.name.startswith("test_"):
+            digest.update(path.name.encode("utf-8"))
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _backend():
+    images = {Path(sys.executable).resolve(), Path(getattr(sys, "_base_executable", sys.executable)).resolve()}
+    return verified_backend(STATE_DIR, PROJECT_DIR, APP_PORT, images)
+
+
+def _prepare_port(build, *, debug=False, stop=False):
+    if not listeners(APP_PORT):
+        return False
+    with _backend() as backend:
+        healthy = _secure_server(get_json(APP_URL + "/health"))
+        if not healthy:
+            time.sleep(0.25)
+            healthy = _secure_server(get_json(APP_URL + "/health"))
+        if not debug and not stop and healthy and backend.identity.build == build:
+            return True
+        if backend.identity.debug and (not stop or not healthy):
+            raise RuntimeError("Stop the active VS Code debug session to release port 8000.")
+        if backend.request_exit(7000):
+            return False
+        if healthy or _secure_server(get_json(APP_URL + "/health")):
+            raise RuntimeError("The existing SuperAI backend is still running. Wait for its current work to finish.")
+        print("Recovering the verified, unresponsive SuperAI backend…", flush=True)
+        if not backend.terminate_stale():
+            raise RuntimeError("Windows could not release the stale SuperAI backend.")
+    return False
+
+
+@contextmanager
+def _reserve_backend(build, *, debug=False):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, shutdown_event() as (event_name, event_handle):
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", APP_PORT))
+        listener.listen()
+        identity = write_identity(STATE_DIR, PROJECT_DIR, build, event_name, debug)
+        try:
+            yield listener, event_handle
+        finally:
+            remove_identity(STATE_DIR, identity)
+
+
+def _serve_backend(listener, event_handle, launch_token, *, show_browser=False):
+    import uvicorn
+
+    os.environ[TOKEN_ENV] = launch_token
+    config = uvicorn.Config("app:app", host="127.0.0.1", port=APP_PORT, proxy_headers=False, access_log=False,
+                            timeout_graceful_shutdown=5)
+    server = uvicorn.Server(config)
+    done = threading.Event()
+
+    def request_exit():
+        while not done.is_set():
+            if wait(event_handle, 200):
+                server.should_exit = True
+                return
+
+    def launch_browser():
+        while not done.wait(0.25):
+            if server.started and _secure_server(get_json(APP_URL + "/health")):
+                try:
+                    open_window(launch_token)
+                    print(f"SuperAI is running at {APP_URL}", flush=True)
+                except (OSError, RuntimeError) as exc:
+                    print(str(exc), file=sys.stderr)
+                return
+
+    shutdown = threading.Thread(target=request_exit, name="superai-shutdown", daemon=True)
+    shutdown.start()
+    if show_browser:
+        threading.Thread(target=launch_browser, name="superai-desktop", daemon=True).start()
+    try:
+        server.run(sockets=[listener])
+    finally:
+        done.set()
+        shutdown.join(timeout=1)
+        os.environ.pop(TOKEN_ENV, None)
+
+
+def start_server(launch_token, build=None):
+    if _prepare_port(build or _build_identity()):
         return
-    if health.get("app") == "SuperAI":
-        raise RuntimeError("An older SuperAI server is still running. Restart that server before signing in.")
-    if occupied(8000):
-        raise RuntimeError("Port 8000 is occupied by another service.")
     environment = {**os.environ, TOKEN_ENV: launch_token}
-    process = start_background([sys.executable, "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", "8000",
-                                "--no-proxy-headers", "--no-access-log"], "server.log", environment)
+    process = start_background([sys.executable, str(PROJECT_DIR / "launcher.py"), "--server-worker"],
+                               "server.log", environment)
     if not _secure_server(wait_for(APP_URL + "/health", "app", process)):
         raise RuntimeError("The SuperAI server failed to start. See server.log in the SuperAI data directory.")
+    with _backend():
+        return
 
 
 def _browser_handoff(launch_token):
@@ -326,6 +419,8 @@ def _open_browser(url):
 
 
 def open_window(launch_token):
+    with _backend():
+        pass
     marker, handoff = _browser_handoff(launch_token)
     try:
         _open_browser(handoff.as_uri())
@@ -348,6 +443,38 @@ def create_desktop_shortcut():
     return install_shortcut()
 
 
+def _configure_launch(args, launch_token, resources):
+    with launcher_lock("Launch", 30_000) as acquired:
+        if not acquired:
+            if args.shortcut_only or args.repair or args.debug_desktop or args.stop_server:
+                raise RuntimeError("Another SuperAI launcher is still preparing the local server.")
+            if not args.no_browser:
+                open_window(launch_token)
+            return None, False
+        if args.shortcut_only:
+            print(f"SuperAI shortcut created at {create_desktop_shortcut()}", flush=True)
+            return None, False
+        build = _build_identity()
+        if args.stop_server:
+            _prepare_port(build, stop=True)
+            print("The SuperAI backend is stopped.", flush=True)
+            return None, False
+        if not args.ui_only:
+            provision_packages(repair=args.repair)
+        try:
+            create_desktop_shortcut()
+        except (OSError, ImportError, RuntimeError) as exc:
+            print(f"Desktop shortcut setup could not finish. {exc}", flush=True)
+        if args.debug_desktop:
+            _prepare_port(build, debug=True)
+            return resources.enter_context(_reserve_backend(build, debug=True)), False
+        start_server(launch_token, build)
+        if not args.no_browser:
+            open_window(launch_token)
+        print(f"SuperAI is running at {APP_URL}", flush=True)
+        return None, True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-browser", action="store_true", help="start services without opening a window")
@@ -357,34 +484,33 @@ def main():
     parser.add_argument("--resume-model-ranges", action="store_true", help="resume the default model in small ranges")
     parser.add_argument("--repair", action="store_true", help="check and repair the virtual environment and local services")
     parser.add_argument("--shortcut-only", action="store_true", help="set up the desktop shortcut without starting services")
+    parser.add_argument("--debug-desktop", action="store_true", help="serve the authenticated desktop in the debugger process")
+    parser.add_argument("--stop-server", action="store_true", help="stop a verified SuperAI backend")
+    parser.add_argument("--server-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("This launcher is for Windows 11.")
     if args.repair and args.ui_only:
         parser.error("Repair prepares dependencies. Remove --ui-only to run it.")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if args.server_worker:
+        launch_token = os.environ.get(TOKEN_ENV)
+        if not launch_token:
+            parser.error("Start the backend through the SuperAI launcher.")
+        with _reserve_backend(_build_identity()) as (listener, event):
+            _serve_backend(listener, event, launch_token)
+        return
     launch_token = new_launch_token()
-    with launcher_lock("Launch", 30_000) as acquired:
-        if not acquired:
-            if args.shortcut_only or args.repair or not _secure_server(get_json(APP_URL + "/health")):
-                raise RuntimeError("Another SuperAI launcher is still preparing the local server.")
-            if not args.no_browser:
-                open_window(launch_token)
+    with ExitStack() as resources:
+        debug_server, launched = _configure_launch(args, launch_token, resources)
+        if debug_server:
+            executable = locate_ollama()
+            if executable:
+                start_ollama(executable)
+            listener, event = debug_server
+            _serve_backend(listener, event, launch_token, show_browser=not args.no_browser)
             return
-        if args.shortcut_only:
-            print(f"SuperAI shortcut created at {create_desktop_shortcut()}", flush=True)
-            return
-        if not args.ui_only:
-            provision_packages(repair=args.repair)
-        try:
-            create_desktop_shortcut()
-        except (OSError, ImportError, RuntimeError) as exc:
-            print(f"Desktop shortcut setup could not finish. {exc}", flush=True)
-        start_server(launch_token)
-        if not args.no_browser:
-            open_window(launch_token)
-        print(f"SuperAI is running at {APP_URL}", flush=True)
-    if not args.ui_only:
+    if launched and not args.ui_only:
         with launcher_lock("Setup", 0) as acquired:
             if not acquired:
                 return

@@ -8,6 +8,8 @@ Double-click the **SuperAI** desktop shortcut or `start_superai.bat`. The first 
 
 Run `start_superai.bat --no-browser` to start the services without opening a window. If you have already installed the Python dependencies and want to start only the local UI, use `start_superai.bat --ui-only`. Double-click `repair_superai.bat` to repair the environment and start the app. The repair keeps the existing conversation database, workspace, and connection vault. Check `server.log` and `ollama.log` under `%LOCALAPPDATA%\SuperAI` if a service fails to open.
 
+Open this folder in Visual Studio Code and press **F5** with the **SuperAI Desktop** configuration to debug the local backend and open an authenticated app window. The launcher creates a fresh one-time credential and uses the loopback port. If an unrelated program owns port 8000, startup reports the conflict.
+
 The launcher uses a one-time authorization link to open an authenticated desktop session. The browser holds the session in a Strict, HttpOnly cookie. Open the desktop shortcut again if you see the locked page. API and WebSocket requests require a valid session and a loopback host. On this machine the boundary assumes a trusted Windows account and browser profile. Administrators and programs running with that account’s file or process permissions can access those resources.
 
 ## Use the workspace
@@ -56,9 +58,13 @@ Open **Connections & Extensions → AI Cloud Compute & Free GPUs** to configure 
 
 Agent runs, local documents, saved memory, custom system instructions, private requests, and chats with local or quarantined history are routed to Ollama. The firewall uses the available context and recognizable private markers. Use Offline Vault when pasting sensitive text that may look public. Web excerpts and email bodies are presented as passive data, with tool execution disabled for affected chats. The app masks configured credentials and recognized token formats in chat storage, logs, and tool output.
 
+Chats that handle email, calendar data, workspace files, or uploaded documents keep a persistent **Private Vault Thread (Local Locked)** badge. Follow-up messages in these chats stay on Ollama. For Groq, Google AI Studio, and OpenRouter, **Refresh Models** checks the enabled model options using the saved provider key.
+
 Each provider controls its model availability, quotas, and billing. The built-in presets use documented free routes. Confirm your account settings before enabling a provider, especially for a custom endpoint. [Groq limits](https://console.groq.com/docs/rate-limits) · [Gemini pricing](https://aistudio.google.com/docs/pricing) · [OpenRouter free models](https://openrouter.ai/collections/free-models) · [Cloudflare Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 
 ## Verify
+
+In VS Code, run **Tasks: Run Task → Run Full Audit & Tests**. To install the audit tools in a new environment, run `.venv\Scripts\python.exe -m pip install -r requirements-dev.txt` after creating the environment.
 
 ```bat
 set PYTHONUTF8=1

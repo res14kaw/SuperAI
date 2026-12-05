@@ -1,7 +1,16 @@
 .venv/
 __pycache__/
 *.py[cod]
+connections.enc
+.superai_secret.key
+superai.db*
 *.db
 *.db-shm
 *.db-wal
 superai_workspace/
+.env
+.env.*
+.pytest_cache/
+.ruff_cache/
+*.key
+*.pem

@@ -8,7 +8,7 @@ const byId = (id) => document.getElementById(id);
 const state = {
   status: {}, settings: { mode: 'safe', routing_mode: 'auto', num_ctx: 8192, temperature: .7 },
   threads: [], projects: [], thread: null, documents: [], messages: [], artifacts: [], web: false, research: false, agent: false, urls: [],
-  generation: null, speaking: false, stopListening: null
+  generation: null, uploads: 0, speaking: false, stopListening: null
 };
 const routeModes = {
   auto: { label: 'Auto', title: 'Auto-Smart Cascade', icon: 'route', description: 'Uses enabled cloud providers for heavier work. It can fall back to Local Ollama.' },
@@ -182,9 +182,13 @@ function updateRouting() {
   toggle.setAttribute('aria-label', `Inference routing, ${config.label}`);
   byId('routing-label').textContent = config.label;
   byId('routing-icon').setAttribute('href', `#icon-${config.icon}`);
-  const offline = mode === 'offline';
-  for (const id of ['web-toggle', 'urls-toggle', 'research-toggle']) byId(id).disabled = offline;
-  if (offline) {
+  updateWebAvailability();
+}
+
+function updateWebAvailability() {
+  const localOnly = state.settings.routing_mode === 'offline' || state.thread?.private_locked === true;
+  for (const id of ['web-toggle', 'urls-toggle', 'research-toggle']) byId(id).disabled = localOnly;
+  if (localOnly) {
     resetWebInputs();
     renderAttachments();
   }
@@ -235,6 +239,12 @@ function threadListItem(thread) {
   const label = thread.title || 'New chat';
   const item = button(label, 'thread-button');
   item.replaceChildren(icon('chat'), element('span', { textContent: label }));
+  if (thread.private_locked) {
+    const locked = icon('shield');
+    locked.classList.add('thread-vault-icon');
+    item.append(locked);
+    item.title = `${label} · Private Vault Thread (Local Locked)`;
+  }
   if (String(thread.id) === String(state.thread?.id)) item.setAttribute('aria-current', 'true');
   item.addEventListener('click', () => openThread(thread.id).catch(report));
   return element('li', {}, item);
@@ -279,13 +289,27 @@ async function loadThreads() {
   const threads = listFrom(await api(`/threads${query ? `?q=${encodeURIComponent(query)}` : ''}`), 'threads');
   if (current !== latestSearch) return;
   state.threads = threads;
-  renderThreads();
+  const currentThread = threads.find(({ id }) => id === state.thread?.id);
+  if (currentThread?.private_locked && !state.thread.private_locked) markThreadPrivate(currentThread.id);
+  else renderThreads();
 }
 
 function renderThreadHeader() {
   byId('thread-title').textContent = state.thread?.title || 'New chat';
   byId('thread-menu').hidden = !state.thread;
+  byId('thread-vault-badge').hidden = state.thread?.private_locked !== true;
+  updateWebAvailability();
   renderThreads();
+}
+
+function markThreadPrivate(id) {
+  const listed = state.threads.find((thread) => thread.id === id);
+  const listingChanged = listed && !listed.private_locked;
+  if (listingChanged) listed.private_locked = true;
+  if (state.thread?.id === id && state.thread.private_locked !== true) {
+    state.thread.private_locked = true;
+    renderThreadHeader();
+  } else if (listingChanged) renderThreads();
 }
 
 function showConversation() {
@@ -615,7 +639,8 @@ function updateGenerating(active) {
   send.name = active ? 'stop' : 'send';
   send.setAttribute('aria-label', label);
   send.title = label;
-  byId('composer-status').textContent = active ? 'Generating locally…' : 'Enter to send · Shift + Enter for a new line';
+  send.disabled = !active && state.uploads > 0;
+  byId('composer-status').textContent = active ? 'Generating…' : state.uploads ? 'Indexing documents…' : 'Enter to send · Shift + Enter for a new line';
 }
 
 function stopWork(quiet = false) {
@@ -648,6 +673,7 @@ async function sendMessage(event) {
   event.preventDefault();
   if (stopping) return;
   if (state.generation) return stopWork();
+  if (state.uploads) return;
   const input = byId('message');
   const content = input.value.trim();
   if (!content) return;
@@ -704,7 +730,10 @@ async function sendMessage(event) {
         renderSources(assistant.sources, shownSources);
       } else if (type === 'route') {
         route = data;
+        if (data.private_locked) markThreadPrivate(thread.id);
         renderRoute(assistant.routing, route, fallback);
+      } else if (type === 'privacy') {
+        if (data.private_locked) markThreadPrivate(thread.id);
       } else if (type === 'reset') {
         if (frame) cancelAnimationFrame(frame);
         frame = 0;
@@ -775,7 +804,7 @@ async function sendMessage(event) {
       const threadId = state.thread.id;
       api(`/threads/${threadId}`).then((payload) => {
         if (!state.generation && state.thread?.id === threadId && payload.thread) {
-          state.thread = payload.thread;
+          state.thread = { ...payload.thread, private_locked: Boolean(payload.thread.private_locked || state.thread.private_locked) };
           renderThreadHeader();
         }
       }).catch(report);
@@ -788,20 +817,28 @@ async function sendMessage(event) {
 
 async function uploadDocuments(files) {
   if (!files.length) return;
-  const thread = await ensureThread();
+  state.uploads += 1;
+  updateGenerating(Boolean(state.generation));
   notice('Indexing documents…');
   const failures = [];
-  for (const file of files) {
-    const body = new FormData();
-    body.append('file', file);
-    try {
-      const payload = await api(`/threads/${thread.id}/documents`, { method: 'POST', body });
-      if (state.thread?.id !== thread.id) continue;
-      state.documents.push(payload.document || payload);
-      renderAttachments();
-    } catch (error) {
-      failures.push(`${file.name}: ${error.message}`);
+  try {
+    const thread = await ensureThread();
+    for (const file of files) {
+      const body = new FormData();
+      body.append('file', file);
+      try {
+        const payload = await api(`/threads/${thread.id}/documents`, { method: 'POST', body });
+        if (payload.private_locked) markThreadPrivate(thread.id);
+        if (state.thread?.id !== thread.id) continue;
+        state.documents.push(payload.document || payload);
+        renderAttachments();
+      } catch (error) {
+        failures.push(`${file.name}: ${error.message}`);
+      }
     }
+  } finally {
+    state.uploads -= 1;
+    updateGenerating(Boolean(state.generation));
   }
   notice(failures.length ? failures.join(' · ') : 'Documents indexed.', Boolean(failures.length));
 }
