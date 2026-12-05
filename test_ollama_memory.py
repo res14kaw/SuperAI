@@ -1,0 +1,91 @@
+"""Regression tests for per-reply local model selection."""
+
+import unittest
+from unittest.mock import AsyncMock, call, patch
+
+from ollama_client import (
+    DEFAULT_MODEL,
+    LOW_MEMORY_MODEL,
+    LocalModelChoice,
+    Ollama,
+    OllamaError,
+    OllamaMemoryError,
+)
+
+CODER = {"name": DEFAULT_MODEL, "size": 4_683_087_561, "details": {"family": "qwen2"}}
+LIGHT_CODER = {"name": LOW_MEMORY_MODEL, "size": 986_000_000, "details": {"family": "qwen2"}}
+TEXT = {"capabilities": ["completion"], "model_info": {
+    "general.architecture": "qwen2", "qwen2.block_count": 28,
+    "qwen2.embedding_length": 3584, "qwen2.attention.head_count": 28,
+    "qwen2.attention.head_count_kv": 4,
+}}
+
+
+class LocalModelSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.ollama = Ollama()
+        self.addAsyncCleanup(self.ollama.close)
+
+    async def test_cold_load_falls_back_without_weakening_single_model_check(self):
+        with patch.object(self.ollama, "model_list", AsyncMock(return_value=[CODER, LIGHT_CODER])), patch.object(
+            self.ollama, "request", AsyncMock(return_value=TEXT),
+        ), patch("ollama_client.available_physical_memory", return_value=5_300_000_000):
+            with self.assertRaises(OllamaMemoryError):
+                await self.ollama.check_budget(DEFAULT_MODEL, 8192)
+            choice = await self.ollama.select_local_model(DEFAULT_MODEL, 8192)
+
+        self.assertEqual(choice.model, LOW_MEMORY_MODEL)
+        self.assertEqual(choice.context, 8192)
+        self.assertIn(DEFAULT_MODEL, choice.fallback_reason)
+        self.assertIn(LOW_MEMORY_MODEL, choice.fallback_reason)
+
+    async def test_model_priority_keeps_requested_model_when_shorter_context_fits(self):
+        with patch.object(self.ollama, "model_list", AsyncMock(return_value=[CODER, LIGHT_CODER])), patch.object(
+            self.ollama, "request", AsyncMock(return_value=TEXT),
+        ) as show, patch("ollama_client.available_physical_memory", return_value=6_000_000_000):
+            choice = await self.ollama.select_local_model(DEFAULT_MODEL, 8192)
+
+        self.assertEqual(choice, LocalModelChoice(DEFAULT_MODEL, 7168))
+        show.assert_awaited_once_with("POST", "/api/show", {"model": DEFAULT_MODEL})
+
+    async def test_prefers_same_model_family_and_skips_noncompletion_and_remote_models(self):
+        embedding = "qwen2.5-coder-embedding:1b"
+        remote = "qwen2.5-coder-external:2b"
+        models = [
+            CODER, LIGHT_CODER,
+            {"name": "llama3.2:3b", "size": 2_100_000_000, "details": {"family": "llama"}},
+            {"name": embedding, "size": 1_300_000_000, "details": {"family": "qwen2"}},
+            {"name": remote, "size": 1_400_000_000, "details": {"family": "qwen2"}},
+        ]
+        with patch.object(self.ollama, "model_list", AsyncMock(return_value=models)), patch.object(
+            self.ollama, "request", AsyncMock(side_effect=[
+                TEXT, {**TEXT, "remote_model": "hosted"}, {"capabilities": ["embedding"]}, TEXT,
+            ]),
+        ) as show, patch("ollama_client.available_physical_memory", return_value=5_300_000_000):
+            choice = await self.ollama.select_local_model(DEFAULT_MODEL, 8192)
+
+        self.assertEqual(choice.model, LOW_MEMORY_MODEL)
+        self.assertEqual(show.await_args_list, [
+            call("POST", "/api/show", {"model": model})
+            for model in [DEFAULT_MODEL, remote, embedding, LOW_MEMORY_MODEL]
+        ])
+
+    async def test_no_fallback_when_every_smaller_model_exceeds_available_memory(self):
+        with (
+            patch.object(self.ollama, "model_list", AsyncMock(return_value=[CODER, LIGHT_CODER])),
+            patch.object(self.ollama, "request", AsyncMock(return_value=TEXT)),
+            patch("ollama_client.available_physical_memory", return_value=900_000_000),
+            self.assertRaisesRegex(OllamaMemoryError, "No compatible smaller installed model could fit"),
+        ):
+            await self.ollama.select_local_model(DEFAULT_MODEL, 8192)
+
+    async def test_does_not_fallback_after_an_unrelated_ollama_error(self):
+        with (
+            patch.object(self.ollama, "model_list", AsyncMock(return_value=[CODER, LIGHT_CODER])),
+            patch.object(self.ollama, "request", AsyncMock(side_effect=OllamaError("Ollama unavailable"))) as show,
+            self.assertRaisesRegex(OllamaError, "Ollama unavailable") as exc,
+        ):
+            await self.ollama.select_local_model(DEFAULT_MODEL, 8192)
+
+        self.assertNotIsInstance(exc.exception, OllamaMemoryError)
+        show.assert_awaited_once_with("POST", "/api/show", {"model": DEFAULT_MODEL})

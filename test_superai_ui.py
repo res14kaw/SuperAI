@@ -22,7 +22,7 @@ import uvicorn
 from app import create_app
 from connection_providers import ConnectionError as ProviderError
 from llm_router import CloudFailure
-from ollama_client import DEFAULT_MODEL, Ollama
+from ollama_client import DEFAULT_MODEL, LocalModelChoice, Ollama
 from session_auth import SessionAuth
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -43,6 +43,9 @@ class BrowserOllama:
 
     async def check_budget(self, model, context):
         return context
+
+    async def select_local_model(self, model, context):
+        return LocalModelChoice(model, await self.check_budget(model, context), "")
 
     async def model_list(self):
         return [{"name": DEFAULT_MODEL, "size": 4_700_000_000, "loaded_size": 0}]

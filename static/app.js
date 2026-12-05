@@ -530,6 +530,7 @@ function renderRoute(target, route, fallback = '') {
       icon(route.privacy_lock ? 'shield' : route.provider === 'ollama' || route.provider === 'local' ? 'models' : 'cloud'), label);
     target.append(badge);
     if (route.reason && typeof route.reason === 'string') target.append(element('span', { textContent: route.reason }));
+    if (route.fallback_reason) target.append(element('span', { className: 'route-fallback', textContent: route.fallback_reason }));
   }
   if (fallback) target.append(element('span', { className: 'route-fallback', textContent: fallback }));
   target.hidden = !target.childElementCount;

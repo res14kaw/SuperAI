@@ -46,6 +46,7 @@ from local_state import PROJECT_DIR, STATE_DIR, VOICE_MODEL
 from ollama_client import (
     DEFAULT_MODEL,
     PRESETS,
+    LocalModelChoice,
     Ollama,
     OllamaError,
     validate_model_name,
@@ -980,13 +981,21 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     output = SafeStream(redactor)
                     local_warning = ""
                     added_content = False
+                    selected_local: LocalModelChoice | None = None
 
-                    async def local_messages(*, agent):
-                        nonlocal local_warning
-                        context = await ollama.check_budget(model, requested_context)
-                        if context < requested_context:
-                            local_warning = f"Using {context:,} context tokens for this turn to fit the model and available RAM."
-                        config["num_ctx"] = context
+                    async def prepare_local() -> LocalModelChoice:
+                        nonlocal selected_local, local_warning
+                        if selected_local is not None:
+                            return selected_local
+                        choice: LocalModelChoice = await ollama.select_local_model(model, requested_context)
+                        selected_local = choice
+                        config["num_ctx"] = choice.context
+                        if choice.context < requested_context:
+                            local_warning = (f"Using {choice.context:,} context tokens for this turn "
+                                             "to fit the model and available RAM.")
+                        return choice
+
+                    def local_messages(*, agent):
                         prompt = message
                         if prior_reply and prior_reply["content"]:
                             ending = quarantine(prior_reply["content"][-1400:])
@@ -995,9 +1004,10 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                             deep_research=body.deep_research, quarantined=quarantined)
 
                     async def local_tokens():
-                        messages = await local_messages(agent=False)
+                        choice = await prepare_local()
+                        messages = local_messages(agent=False)
                         complete = False
-                        async for item in ollama.stream("/api/chat", ollama.chat_payload(model, messages, config)):
+                        async for item in ollama.stream("/api/chat", ollama.chat_payload(choice.model, messages, config)):
                             if token := item.get("message", {}).get("content", ""):
                                 yield token
                             complete |= bool(item.get("done"))
@@ -1005,9 +1015,12 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                             raise OllamaError("Ollama stopped before the response completed.")
 
                     if body.agent and not quarantined:
-                        messages = await local_messages(agent=True)
+                        choice = await prepare_local()
+                        route = {**route, "model": choice.model}
+                        messages = local_messages(agent=True)
                         yield sse("route", {**route, "privacy_lock": True, "private_locked": thread_private,
-                                            "reason": decision.reason, "mode": mode})
+                                            "reason": decision.reason, "mode": mode,
+                                            "fallback_reason": choice.fallback_reason})
                         if local_warning:
                             yield sse("warning", {"message": local_warning})
                         specs = []
@@ -1018,11 +1031,11 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 yield sse("warning", {"message": redactor.text(str(exc))})
                         roles = ["Coder & Terminal", "File & RAG"] + (["Connected Extensions"] if specs else [])
                         yield sse("stage", stage("Planner", "running", "Preparing the task steps."))
-                        plan = await plan_task(ollama, model, message, config, roles)
+                        plan = await plan_task(ollama, choice.model, message, config, roles)
                         yield sse("plan", {"steps": redactor.data(plan.steps)})
                         yield sse("stage", stage("Planner", "done", "Task plan ready."))
                         async for event, payload in swarm_events(ollama, application.state.workspace,
-                                application.state.approvals, hub, model, messages, config, lambda: settings()["mode"], plan, specs,
+                                application.state.approvals, hub, choice.model, messages, config, lambda: settings()["mode"], plan, specs,
                                 cancellation=cancellation, redactor=redactor, lock_private=lock_thread,
                                 on_quarantine=lambda: db.quarantine_thread(identifier)):
                             if event == "token":
@@ -1058,6 +1071,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 secret_values=redactor.values, temperature=config["temperature"]):
                             if event == "route":
                                 route = payload
+                                if route.get("provider") == "ollama":
+                                    choice = await prepare_local()
+                                    route = {**route, "model": choice.model, "fallback_reason": choice.fallback_reason}
                                 reason = "This private thread stays on Local Ollama." if thread_private else decision.reason
                                 yield sse("route", redactor.data({**route, "privacy_lock": decision.private or thread_private,
                                                                   "private_locked": thread_private, "reason": reason, "mode": mode}))
@@ -1078,6 +1094,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                             elif event == "done":
                                 route = payload
                                 finished_on_cloud = route.get("provider") not in {None, "ollama"}
+                                if not finished_on_cloud and selected_local is not None:
+                                    route = {**route, "model": selected_local.model}
                             else:
                                 yield sse(event, redactor.data(payload))
                     if text := output.finish():
@@ -1090,6 +1108,11 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     if saved is None:
                         raise OllamaError("This reply is no longer available to continue.")
                     yield sse("done", {"message": saved})
+                except OllamaError as exc:
+                    logger.warning("Local inference failed: %s", redactor.text(str(exc)),
+                                   extra={"operation": "chat_generation", "thread_id": identifier})
+                    saved = preserve_reply()
+                    yield sse("error", {"message": redactor.text(str(exc)), "reply": saved})
                 except Exception:
                     logger.exception("Chat generation failed", extra={"operation": "chat_generation", "thread_id": identifier})
                     saved = preserve_reply()

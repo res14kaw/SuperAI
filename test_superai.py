@@ -37,7 +37,7 @@ from connections_hub import ConnectionsHub
 from database import DEFAULT_SETTINGS, Database, open_database
 from llm_router import CloudFailure, stream_cascade
 from model_download import assemble, fetch_segment
-from ollama_client import DEFAULT_MODEL, Ollama
+from ollama_client import DEFAULT_MODEL, LocalModelChoice, Ollama, OllamaError
 from privacy import RedactingLogFilter, SafeStream, SecretRedactor, sensitive_text
 from rag import parse_document
 from research import research_events
@@ -66,6 +66,9 @@ class FakeOllama(Ollama):
 
     async def check_budget(self, model, context):
         return context
+
+    async def select_local_model(self, model, context):
+        return LocalModelChoice(model, await self.check_budget(model, context))
 
     async def model_list(self):
         return [{"name": DEFAULT_MODEL, "size": 4_700_000_000, "loaded_size": 0}]
@@ -626,6 +629,32 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(thread)).json()["thread"]["quarantined"], 1)
         self.assertIn(("privacy", {"private_locked": True}), events(response))
         self.assertTrue((await self.client.get(thread)).json()["thread"]["private_locked"])
+
+    async def test_chat_reports_and_saves_the_local_memory_fallback(self):
+        thread = await self.make_thread()
+        smaller = "qwen2.5-coder:1.5b"
+        choice = LocalModelChoice(smaller, 4096, "Using a smaller local model to fit available RAM.")
+        with patch.object(self.ollama, "select_local_model", new=AsyncMock(return_value=choice)) as selector:
+            response = await self.client.post(f"{thread}/chat", json={"message": "Hello", "routing_mode": "offline"})
+        selector.assert_awaited_once_with(DEFAULT_MODEL, 8192)
+        frames = events(response)
+        route = next(body for event, body in frames if event == "route")
+        self.assertEqual(route["model"], smaller)
+        self.assertEqual(route["fallback_reason"], choice.fallback_reason)
+        self.assertEqual(self.ollama.payloads[-1]["model"], smaller)
+        self.assertEqual(self.ollama.payloads[-1]["options"]["num_ctx"], 4096)
+        self.assertEqual(frames[-1][1]["message"]["model"], smaller)
+        self.assertEqual((await self.client.get("/api/settings")).json()["model"], DEFAULT_MODEL)
+
+    async def test_local_model_error_is_actionable_and_leaves_a_retry(self):
+        thread = await self.make_thread()
+        detail = "Windows has 4.9 GB of RAM available. Free memory or choose a smaller model to continue."
+        with patch.object(self.ollama, "select_local_model", new=AsyncMock(side_effect=OllamaError(detail))):
+            response = await self.client.post(f"{thread}/chat", json={"message": "Hello", "routing_mode": "offline"})
+        error = next(body for event, body in events(response) if event == "error")
+        self.assertEqual(error["message"], detail)
+        self.assertTrue(error["reply"]["interrupted"])
+        self.assertEqual(error["reply"]["content"], "")
 
     async def test_public_cloud_failover_and_local_fallback_preserve_provenance(self):
         groq = {"id": "groq-fixture", "provider": "groq", "label": "Groq", "api_key": "gsk_fixture_test_fake_key",
