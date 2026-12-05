@@ -231,6 +231,34 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(turbo[0][1]["provider"], "gemini")
         self.assertEqual(automatic[0][1]["provider"], "groq")
 
+    async def test_auto_prefers_gemini_and_openrouter_when_no_groq_is_configured(self):
+        providers = [cloud("cloudflare", 1), cloud("custom", 2), cloud("openrouter", 15), cloud("gemini", 10)]
+        groq_settings = [[], [cloud("groq", 1, enabled=False)], [cloud("groq", 1, free_plan_confirmed=False)]]
+
+        with http_fixture(lambda request: httpx.Response(429)):
+            for groq in groq_settings:
+                with self.subTest(groq=bool(groq)):
+                    frames = await self.run_router(providers + groq)
+                    self.assertEqual([data["provider"] for event, data in frames if event == "route"],
+                                     ["gemini", "openrouter", "cloudflare", "custom", "ollama"])
+
+    async def test_turbo_prefers_primary_alternatives_when_groq_has_no_eligible_free_model(self):
+        providers = [cloud("groq"), cloud("cloudflare", 1), cloud("gemini", 2), cloud("openrouter", 3)]
+
+        def resolve_model(config):
+            return None if config["provider"] == "groq" else config["model"]
+
+        with (
+            patch("llm_router.resolve_cloud_model", side_effect=resolve_model) as resolve,
+            patch.dict("llm_router._LATENCIES", {"cloudflare": 0.1, "gemini": 0.4, "openrouter": 0.2}, clear=True),
+            http_fixture(lambda request: httpx.Response(429)),
+        ):
+            frames = await self.run_router(providers, mode="turbo")
+
+        self.assertEqual([data["provider"] for event, data in frames if event == "route"],
+                         ["openrouter", "gemini", "cloudflare", "ollama"])
+        self.assertEqual([invocation.args[0]["provider"] for invocation in resolve.call_args_list].count("groq"), 1)
+
     async def test_timeout_falls_back_and_never_shows_upstream_exception(self):
         async def attempt(config, messages, temperature):
             raise httpx.ReadTimeout(f"secret: {config['api_key']}")

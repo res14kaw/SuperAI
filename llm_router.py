@@ -24,6 +24,7 @@ from privacy import SafeStream, SecretRedactor
 from web_tools import _resolve_public
 
 _MODES = frozenset({"auto", "turbo"})
+_PREFERRED_WITHOUT_GROQ = frozenset({"gemini", "openrouter"})
 _TEXT_ROLES = frozenset({"system", "user", "assistant"})
 _MAX_INPUT_BYTES = 64_000
 _MAX_STREAM_BYTES = 3 * 1024 * 1024
@@ -78,6 +79,15 @@ def _ordered_providers(providers, mode):
     if mode == "turbo":
         return sorted(configured, key=lambda item: (_LATENCIES.get(item["id"], float("inf")), item["priority"]))
     return sorted(configured, key=lambda item: item["priority"])
+
+
+async def _prefer_groq_alternatives(candidates):
+    for candidate in candidates:
+        if candidate["provider"] == "groq":
+            candidate["resolved_model"] = await asyncio.to_thread(resolve_cloud_model, candidate)
+            if candidate["resolved_model"] is not None:
+                return
+    candidates.sort(key=lambda candidate: candidate["provider"] not in _PREFERRED_WITHOUT_GROQ)
 
 
 def _record_latency(identifier, elapsed):
@@ -269,11 +279,15 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
     hidden.update(item["api_key"] for item in candidates)
     redactor = SecretRedactor(hidden)
     public = _public_input(messages, redactor) if candidates else None
+    providers_present = {candidate["provider"] for candidate in candidates}
+    if public is not None and providers_present & _PREFERRED_WITHOUT_GROQ and providers_present - _PREFERRED_WITHOUT_GROQ:
+        await _prefer_groq_alternatives(candidates)
     attempt = cloud_attempt or _stream_provider
     pending: deque[tuple[dict[str, Any], str | None]] = deque((candidate, None) for candidate in candidates if public is not None)
     while pending:
         candidate, replacement = pending.popleft()
-        selected = replacement or await asyncio.to_thread(resolve_cloud_model, candidate)
+        selected = replacement or (candidate["resolved_model"] if "resolved_model" in candidate
+                                   else await asyncio.to_thread(resolve_cloud_model, candidate))
         if selected is None:
             yield "warning", {"message": "The provider catalog offers no verified free model. Trying the next route."}
             continue

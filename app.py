@@ -41,6 +41,7 @@ from backup import (
 )
 from connections_hub import ConnectionError, ConnectionsHub
 from database import DEFAULT_SETTINGS, Database
+from identity import active_extensions, system_identity
 from llm_router import stream_cascade
 from local_state import PROJECT_DIR, STATE_DIR, VOICE_MODEL
 from ollama_client import (
@@ -132,6 +133,7 @@ class Settings(Input):
     model: str | None = Field(default=None, max_length=145)
     system_prompt: str | None = Field(default=None, max_length=10000)
     temperature: float | None = Field(default=None, ge=0, le=2)
+    repeat_penalty: float | None = Field(default=None, ge=0.1, le=2)
     num_ctx: int | None = Field(default=None, ge=2048, le=16384)
     mode: Literal["safe", "autonomous"] | None = None
     routing_mode: RoutingMode | None = None
@@ -264,10 +266,13 @@ def public_source(source, index, *, external=False):
             "external": external, "snippet_only": bool(source.get("snippet_only"))}
 
 
-def build_prompt(settings, history, message, memory, sources, *, agent, deep_research=False, quarantined=False):
+def build_prompt(settings, history, message, memory, sources, *, agent, deep_research=False, quarantined=False,
+                 extensions=()):
     # UTF-8 length gives tighter budgeting for mixed-script and code-heavy chats.
     budget = int((settings["num_ctx"] - (1400 if agent else 1100)) * 2.45)
-    persona = settings["system_prompt"]
+    persona = system_identity(extensions, tools_active=agent)
+    if settings["system_prompt"] != DEFAULT_SETTINGS["system_prompt"]:
+        persona += f"\n\nUser's response preferences:\n{settings['system_prompt']}"
     budget -= len(persona.encode("utf-8")) + len(message.encode("utf-8")) + (2400 if agent else 800)
     if budget < 0:
         raise OllamaError("The current message and system prompt exceed the context budget. Shorten them or increase the context window.")
@@ -488,6 +493,15 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         return {"thread": thread_or_404(identifier), "messages": application.state.db.list_messages(identifier),
                 "documents": application.state.db.list_documents(identifier)}
 
+    @application.post("/api/threads/{identifier}/cloud-unlock")
+    async def unlock_cloud_routing(identifier: str):
+        if application.state.generation.locked():
+            raise HTTPException(409, "Finish the current response before unlocking cloud routing.")
+        thread = application.state.db.set_cloud_override(identifier)
+        if thread is None:
+            raise HTTPException(404, "Conversation not found.")
+        return {"thread": thread}
+
     @application.patch("/api/threads/{identifier}")
     def rename_thread(identifier: str, body: ThreadPatch):
         thread_or_404(identifier)
@@ -581,7 +595,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             if len(data) > MAX_UPLOAD_BYTES:
                 raise HTTPException(413, "Document exceeds the upload size limit.")
             chunks = await asyncio.to_thread(parse_document, name, data)
-            return {**application.state.db.add_document(identifier, name, chunks), "private_locked": True}
+            document = application.state.db.add_document(identifier, name, chunks)
+            current = thread_or_404(identifier)
+            return {**document, "private_locked": current["private_locked"], "cloud_override": current["cloud_override"]}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         finally:
@@ -841,18 +857,16 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                 yield sse("error", {"message": "Conversation not found."})
                 return
             thread_private = bool(current["private_locked"])
+            cloud_override = bool(current["cloud_override"])
 
             def lock_thread():
-                nonlocal thread_private
-                if thread_private:
-                    return False
-                db.lock_private_thread(identifier)
+                nonlocal thread_private, cloud_override
+                changed = db.lock_private_thread(identifier)
                 thread_private = True
-                return True
+                cloud_override = False
+                return changed
 
             private_input = "\n".join((body.message, body.web_query or "", *body.urls))
-            if sensitive_text(private_input, redactor) and lock_thread():
-                yield sse("privacy", {"private_locked": True})
             message = redactor.text(body.message)
             remember = REMEMBER.fullmatch(message) if not (resume_id or body.agent or body.web_query or body.urls
                                                            or body.deep_research) else None
@@ -869,6 +883,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     db.update_thread(identifier, " ".join(message.split())[:75])
                 yield sse("route", {"provider": "ollama", "label": "Local memory", "model": model,
                                     "privacy_lock": True, "private_locked": thread_private,
+                                    "cloud_override": cloud_override,
                                     "reason": "Memory is stored locally.", "mode": mode})
                 yield sse("token", {"content": confirmation})
                 yield sse("done", {"message": saved})
@@ -884,6 +899,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                 parts = []
                 route = {"provider": "ollama", "label": "Local Ollama", "model": model}
                 finished_on_cloud = False
+                allow_cloud = False
 
                 def save_reply(*, interrupted=False, shareable=False):
                     if prior_reply is not None:
@@ -920,25 +936,39 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     memory = db.list_memory()
                     legacy_quarantine = bool(current.get("quarantined") or any(
                         item.get("url") for entry in history for item in entry.get("sources", [])))
-                    local_documents = bool(db.list_documents(identifier))
-                    if not thread_private and (local_documents or any(
-                        item["role"] == "user" and sensitive_text(item["content"], redactor) for item in history
-                    )) and lock_thread():
-                        yield sse("privacy", {"private_locked": True})
-                    decision = decide_routing(mode=mode, message=private_input, redactor=redactor, history=history,
-                        has_documents=local_documents, has_memory=bool(memory), private_locked=thread_private,
-                        custom_prompt=config["system_prompt"] != DEFAULT_SETTINGS["system_prompt"], agent=body.agent,
-                        research=body.deep_research or bool(body.web_query or body.urls), legacy_quarantine=legacy_quarantine)
                     if body.agent:
                         yield sse("stage", stage("File & RAG", "running", "Finding relevant passages in this chat."))
-                    local = db.retrieve(identifier, message, limit=5) if prior_reply is None else []
+                    fresh_context = cloud_override and mode != "offline" and not body.agent and not sensitive_text(private_input, redactor)
+                    local = db.retrieve(identifier, message, limit=5) if prior_reply is None and not fresh_context else []
+                    if local and lock_thread():
+                        yield sse("privacy", {"private_locked": True, "cloud_override": False})
                     if body.agent:
                         summary = f"Found {len(local)} matching document passages." if local else "No matching document passages."
                         yield sse("stage", stage("File & RAG", "done", summary))
+                    decision = decide_routing(mode=mode, message=private_input, redactor=redactor, history=history,
+                        has_documents=bool(local), has_memory=bool(memory), private_locked=thread_private,
+                        custom_prompt=config["system_prompt"] != DEFAULT_SETTINGS["system_prompt"], agent=body.agent,
+                        legacy_quarantine=legacy_quarantine, cloud_override=cloud_override)
+                    history_blocked = any(not item.get("cloud_safe") for item in history) or legacy_quarantine
+                    records = []
+                    if mode != "offline":
+                        try:
+                            records = await asyncio.to_thread(hub.list)
+                        except ConnectionError:
+                            logger.exception("Could not read enabled extension types for the chat prompt")
+                    extensions = active_extensions(records, offline=mode == "offline", workspace_runner=os.name == "nt")
+
+                    def privacy_status():
+                        local_lock = thread_private and not cloud_override
+                        return {"privacy_lock": decision.private or local_lock, "private_locked": thread_private,
+                                "cloud_override": cloud_override, "mode": mode,
+                                "cloud_unlock_available": mode != "offline" and not cloud_override
+                                and (thread_private or history_blocked)}
+
                     web = []
                     query = body.web_query or (body.message if body.deep_research else "")
                     queries_allowed = bool(query and not sensitive_text(query, redactor) and mode != "offline"
-                                           and (not thread_private or body.web_query))
+                                           and (not thread_private or cloud_override or body.web_query))
                     urls = [url for url in body.urls if not sensitive_text(url, redactor)] if mode != "offline" else []
                     if (query and not queries_allowed) or len(urls) != len(body.urls):
                         yield sse("warning", {"message": "Offline Vault blocked the web request." if mode == "offline" else
@@ -1001,7 +1031,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                             ending = quarantine(prior_reply["content"][-1400:])
                             prompt += "\n\nContinue only the unfinished part of the previous reply. Its ending is reference data:\n" + ending
                         return build_prompt(config, history, prompt, memory, sources, agent=agent,
-                                            deep_research=body.deep_research, quarantined=quarantined)
+                                            deep_research=body.deep_research, quarantined=quarantined, extensions=extensions)
 
                     async def local_tokens():
                         choice = await prepare_local()
@@ -1018,8 +1048,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         choice = await prepare_local()
                         route = {**route, "model": choice.model}
                         messages = local_messages(agent=True)
-                        yield sse("route", {**route, "privacy_lock": True, "private_locked": thread_private,
-                                            "reason": decision.reason, "mode": mode,
+                        yield sse("route", {**route, **privacy_status(), "reason": decision.reason,
                                             "fallback_reason": choice.fallback_reason})
                         if local_warning:
                             yield sse("warning", {"message": local_warning})
@@ -1031,7 +1060,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 yield sse("warning", {"message": redactor.text(str(exc))})
                         roles = ["Coder & Terminal", "File & RAG"] + (["Connected Extensions"] if specs else [])
                         yield sse("stage", stage("Planner", "running", "Preparing the task steps."))
-                        plan = await plan_task(ollama, choice.model, message, config, roles)
+                        plan = await plan_task(ollama, choice.model, message, config, roles,
+                                               identity_prompt=system_identity(extensions, tools_active=True))
                         yield sse("plan", {"steps": redactor.data(plan.steps)})
                         yield sse("stage", stage("Planner", "done", "Task plan ready."))
                         async for event, payload in swarm_events(ollama, application.state.workspace,
@@ -1045,11 +1075,14 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                     added_content = True
                                     yield sse("token", {"content": text})
                             else:
+                                if event == "privacy":
+                                    payload = {**payload, "cloud_override": cloud_override, "cloud_unlock_available": mode != "offline"}
                                 yield sse(event, redactor.data(payload))
                     else:
                         if body.agent and quarantined:
-                            yield sse("warning", {"message": "Quarantined content is available for synthesis. Agent tools are paused in this chat."})
+                            yield sse("notice", {"message": "Tools paused for quarantined content"})
                         providers, public_messages = [], []
+                        allow_cloud = decision.allow_cloud
                         if decision.allow_cloud:
                             try:
                                 providers = await asyncio.to_thread(hub.cloud_providers)
@@ -1059,14 +1092,21 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                             if latest is None:
                                 yield sse("error", {"message": "Conversation not found."})
                                 return
-                            if latest["private_locked"] and lock_thread():
-                                yield sse("privacy", {"private_locked": True})
-                            if providers and not thread_private:
+                            thread_private = bool(latest["private_locked"])
+                            cloud_override = bool(latest["cloud_override"])
+                            allow_cloud = not (thread_private and not cloud_override) and (
+                                not decision.exclude_local_context or cloud_override)
+                            if providers and allow_cloud:
                                 public_config = {**DEFAULT_SETTINGS, "num_ctx": max(8192, requested_context)}
-                                public_messages = build_prompt(public_config, history, message, [], sources, agent=False,
-                                                               deep_research=body.deep_research, quarantined=quarantined)
+                                public_history = [] if decision.exclude_local_context else [item for item in history if item.get("cloud_safe")]
+                                public_sources = [item for item in sources if item.get("external")]
+                                public_extensions = (active_extensions([], offline=False, workspace_runner=os.name == "nt")
+                                                     if decision.exclude_local_context else extensions)
+                                public_messages = build_prompt(public_config, public_history, message, [], public_sources,
+                                    agent=False, deep_research=body.deep_research, quarantined=bool(public_sources),
+                                    extensions=public_extensions)
                         async for event, payload in cascade_stream(public_messages, providers, local_tokens, mode=mode,
-                                private=decision.private or thread_private, allow_cloud=decision.allow_cloud and not thread_private,
+                                private=decision.private or (thread_private and not cloud_override), allow_cloud=allow_cloud,
                                 local_model=model,
                                 secret_values=redactor.values, temperature=config["temperature"]):
                             if event == "route":
@@ -1074,9 +1114,12 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 if route.get("provider") == "ollama":
                                     choice = await prepare_local()
                                     route = {**route, "model": choice.model, "fallback_reason": choice.fallback_reason}
-                                reason = "This private thread stays on Local Ollama." if thread_private else decision.reason
-                                yield sse("route", redactor.data({**route, "privacy_lock": decision.private or thread_private,
-                                                                  "private_locked": thread_private, "reason": reason, "mode": mode}))
+                                reason = decision.reason
+                                if thread_private and not cloud_override:
+                                    reason = "This private thread stays on Local Ollama."
+                                elif route.get("provider") == "ollama" and allow_cloud and not providers:
+                                    reason = "No cloud provider enabled"
+                                yield sse("route", redactor.data({**route, **privacy_status(), "reason": reason}))
                             elif event == "reset":
                                 parts.clear()
                                 added_content = False
@@ -1104,7 +1147,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         yield sse("token", {"content": text})
                     if not added_content:
                         raise OllamaError("The model returned an empty response.")
-                    saved = save_reply(shareable=finished_on_cloud and not decision.private and not thread_private)
+                    saved = save_reply(shareable=finished_on_cloud and allow_cloud)
                     if saved is None:
                         raise OllamaError("This reply is no longer available to continue.")
                     yield sse("done", {"message": saved})

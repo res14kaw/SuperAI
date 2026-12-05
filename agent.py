@@ -114,12 +114,19 @@ def operation_preview(workspace, step):
         return ""
 
 
+def has_private_connection_data(tool: str, result: dict[str, Any]) -> bool:
+    """Recognize actual records from the connected inbox or schedule."""
+    records_key = {"read_email": "messages", "list_events": "events"}.get(tool)
+    records = result.get(records_key) if records_key else None
+    return (not ("error" in result or result.get("denied") or result.get("cancelled"))
+            and isinstance(records, list) and any(isinstance(row, dict) and any(row.values()) for row in records))
+
+
 async def coding_events(ollama, workspace, approvals, model, context_messages, settings, current_mode: Callable,
                         *, task_instructions="", extension_handler=None, connection_focus=False,
-                        cancellation=None, redactor=DEFAULT_REDACTOR, on_quarantine=None,
-                        lock_private=None) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+                        cancellation=None, redactor=DEFAULT_REDACTOR, on_quarantine=None) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     instructions = {"role": "system", "content": "\n\n".join(filter(None, (
-        CONNECTION_INSTRUCTIONS if connection_focus else AGENT_INSTRUCTIONS, task_instructions, context_messages[0]["content"],
+        context_messages[0]["content"], CONNECTION_INSTRUCTIONS if connection_focus else AGENT_INSTRUCTIONS, task_instructions,
     )))}
     base = [instructions, *context_messages[1:]]
     notes = []
@@ -164,8 +171,6 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
         elif step.action == "run" and runs >= MAX_RUNS:
             break
         else:
-            if lock_private and lock_private():
-                yield "privacy", {"private_locked": True}
             approved = True
             preview = None
             needs_approval = step.action == "delete" or (step.action in {"write", "run"} and current_mode() == "safe")
@@ -199,7 +204,8 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
             result = {"error": "The tool returned an invalid result."}
         external_read = step.action == "extension" and step.tool in {"read_email", "read_issues", "list_repos", "list_events", "call"}
         if external_read and "error" not in result and not result.get("denied"):
-            if on_quarantine is not None:
+            if on_quarantine is not None and (step.tool not in {"read_email", "list_events"}
+                                              or has_private_connection_data(step.tool, result)):
                 on_quarantine()
             yield "tool", {**summary, "result": result}
             exposed = json.dumps(result, ensure_ascii=False)[:min(11000, settings["num_ctx"] * 2)]

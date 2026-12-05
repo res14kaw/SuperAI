@@ -13,7 +13,8 @@ from unicodedata import category, normalize
 DEFAULT_SETTINGS = {
     "model": "qwen2.5-coder:7b",
     "system_prompt": "You are SuperAI, a helpful local AI assistant. Be accurate and clear.",
-    "temperature": 0.7,
+    "temperature": 0.6,
+    "repeat_penalty": 1.1,
     "num_ctx": 8192,
     "mode": "safe",
     "routing_mode": "auto",
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS threads (
     project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
     quarantined INTEGER NOT NULL DEFAULT 0,
     private_locked INTEGER NOT NULL DEFAULT 0 CHECK (private_locked IN (0,1)),
+    cloud_override INTEGER NOT NULL DEFAULT 0 CHECK (cloud_override IN (0,1)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
@@ -194,7 +196,7 @@ def _configure_index(conn, supported, tables, triggers, rebuild, *, rebuild_now=
 
 
 def _thread_record(row):
-    return dict(row, private_locked=bool(row["private_locked"]))
+    return dict(row, private_locked=bool(row["private_locked"]), cloud_override=bool(row["cloud_override"]))
 
 
 def _read_sources(value):
@@ -206,7 +208,8 @@ def _read_sources(value):
 
 
 def _message_record(row):
-    return dict(row, sources=_read_sources(row["sources"]), interrupted=bool(row["interrupted"]))
+    return dict(row, sources=_read_sources(row["sources"]), cloud_safe=bool(row["cloud_safe"]),
+                interrupted=bool(row["interrupted"]))
 
 
 def _without_marks(text):
@@ -262,9 +265,8 @@ class Database:
                 conn.execute("ALTER TABLE threads ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0")
             if "private_locked" not in columns:
                 conn.execute("ALTER TABLE threads ADD COLUMN private_locked INTEGER NOT NULL DEFAULT 0 CHECK (private_locked IN (0,1))")
-                # Earlier versions shared the quarantine flag for public and connected sources.
-                conn.execute("""UPDATE threads SET private_locked=1 WHERE quarantined=1 OR EXISTS
-                    (SELECT 1 FROM documents WHERE thread_id=threads.id)""")
+            if "cloud_override" not in columns:
+                conn.execute("ALTER TABLE threads ADD COLUMN cloud_override INTEGER NOT NULL DEFAULT 0 CHECK (cloud_override IN (0,1))")
             message_columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
             if "cloud_safe" not in message_columns:
                 conn.execute("ALTER TABLE messages ADD COLUMN cloud_safe INTEGER NOT NULL DEFAULT 0")
@@ -389,8 +391,17 @@ class Database:
     def lock_private_thread(self, thread_id):
         with self._transaction() as conn:
             return conn.execute(
-                "UPDATE threads SET private_locked=1 WHERE id=? AND private_locked=0", (thread_id,),
+                """UPDATE threads SET private_locked=1, cloud_override=0
+                   WHERE id=? AND (private_locked=0 OR cloud_override=1)""", (thread_id,),
             ).rowcount == 1
+
+    def set_cloud_override(self, thread_id, enabled=True):
+        """Record explicit permission for eligible future turns while preserving provenance."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "UPDATE threads SET cloud_override=? WHERE id=? RETURNING *", (bool(enabled), thread_id),
+            ).fetchone()
+            return _thread_record(row) if row is not None else None
 
     def list_messages(self, thread_id):
         with self._transaction() as conn:
@@ -568,7 +579,6 @@ class Database:
                 "INSERT INTO chunks(document_id,name,chunk_index,content) VALUES (?,?,?,?)",
                 ((row["id"], name, index, content) for index, content in enumerate(chunks)),
             )
-            conn.execute("UPDATE threads SET private_locked=1 WHERE id=?", (thread_id,))
             return dict(row)
 
     def delete_document(self, thread_id, document_id):

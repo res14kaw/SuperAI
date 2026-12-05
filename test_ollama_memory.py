@@ -89,3 +89,22 @@ class LocalModelSelectionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIsInstance(exc.exception, OllamaMemoryError)
         show.assert_awaited_once_with("POST", "/api/show", {"model": DEFAULT_MODEL})
+
+
+class OllamaPayloadTests(unittest.TestCase):
+    def test_chat_uses_default_repeat_penalty_for_older_settings(self):
+        payload = Ollama.chat_payload(DEFAULT_MODEL, [], {"temperature": 0.6, "num_ctx": 8192})
+
+        self.assertEqual(payload["options"], {"temperature": 0.6, "num_ctx": 8192, "repeat_penalty": 1.1,
+                                              "num_predict": 2048, "num_batch": 128})
+
+    def test_structured_chat_passes_configured_repeat_penalty(self):
+        schema = {"type": "object"}
+        payload = Ollama.chat_payload(DEFAULT_MODEL, [], {"temperature": 0.6, "num_ctx": 4096,
+                                           "repeat_penalty": 1.2}, stream=False, schema=schema)
+
+        self.assertEqual(payload["options"]["repeat_penalty"], 1.2)
+        self.assertEqual(payload["options"]["temperature"], 0.3)
+        self.assertEqual(payload["options"]["num_ctx"], 4096)
+        self.assertEqual(payload["format"], schema)
+        self.assertFalse(payload["stream"])

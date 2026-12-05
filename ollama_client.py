@@ -10,6 +10,7 @@ import httpx
 
 OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5-coder:7b"
+DEFAULT_REPEAT_PENALTY = 1.1
 LOW_MEMORY_MODEL = "qwen2.5-coder:1.5b"
 PRESETS = [
     {"name": DEFAULT_MODEL, "label": "Coding", "description": "Qwen 2.5 Coder 7B · about 4.7 GB"},
@@ -243,6 +244,7 @@ class Ollama:
     def chat_payload(model, messages, settings, *, stream=True, schema=None):
         payload = {"model": model, "messages": messages, "stream": stream, "keep_alive": "90s", "options": {
             "temperature": settings["temperature"], "num_ctx": settings["num_ctx"],
+            "repeat_penalty": settings.get("repeat_penalty", DEFAULT_REPEAT_PENALTY),
             "num_predict": min(2048, settings["num_ctx"] // 4), "num_batch": 128,
         }}
         if schema:

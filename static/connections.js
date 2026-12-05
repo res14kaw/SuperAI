@@ -105,6 +105,7 @@ export function createConnectionsHub(deps) {
     const remove = button(`Remove ${name}`, 'icon-button', 'trash');
     const toggle = element('input', { type: 'checkbox', checked: connection.enabled });
     toggle.setAttribute('aria-label', `Enable ${name}`);
+    const rowActions = [edit, test, toggle, remove];
     const error = element('div', { className: 'dialog-error', role: 'alert' });
     const update = async () => {
       await refresh();
@@ -126,7 +127,8 @@ export function createConnectionsHub(deps) {
       }
     }));
     toggle.addEventListener('change', handleUpdate(error, async () => {
-      toggle.disabled = true;
+      const availableActions = rowActions.filter((control) => !control.disabled);
+      for (const control of availableActions) control.disabled = true;
       const enabled = toggle.checked;
       try {
         await api(route(connection.id), { method: 'PATCH', body: { enabled } });
@@ -135,16 +137,18 @@ export function createConnectionsHub(deps) {
         toggle.checked = !enabled;
         throw failure;
       } finally {
-        toggle.disabled = false;
+        for (const control of availableActions) control.disabled = false;
       }
     }));
     const controls = element('div', { className: 'form-actions' }, edit, test, element('label', { className: 'hub-toggle' }, toggle, 'Enabled'), remove);
     if (discoverableProviders.has(cloud?.provider) && editing?.id !== connection.id) {
-      controls.insertBefore(modelRefreshButton(connection, error, () => {
+      const refreshModels = modelRefreshButton(connection, error, () => {
         selectedKind = 'cloud';
         editing = connection;
         render();
-      }), remove);
+      });
+      rowActions.push(refreshModels);
+      controls.insertBefore(refreshModels, remove);
     }
     remove.addEventListener('click', () => {
       const confirm = button('Remove connection', 'button danger');

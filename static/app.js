@@ -1,4 +1,4 @@
-import { findArtifacts } from './artifacts.js';
+import { analyzeArtifacts } from './artifacts.js';
 import { createConnectionsHub } from './connections.js';
 import { requireSession } from './session.js';
 import { readAloud, startListening, stopSpeaking } from './voice.js';
@@ -6,16 +6,17 @@ import { createWorkbench } from './workbench.js';
 
 const byId = (id) => document.getElementById(id);
 const state = {
-  status: {}, settings: { mode: 'safe', routing_mode: 'auto', num_ctx: 8192, temperature: .7 },
+  status: {}, settings: { mode: 'safe', routing_mode: 'auto', num_ctx: 8192, temperature: .6 },
   threads: [], projects: [], thread: null, documents: [], messages: [], artifacts: [], web: false, research: false, agent: false, urls: [],
-  generation: null, uploads: 0, speaking: false, stopListening: null
+  generation: null, uploads: 0, speaking: false, stopListening: null, historyUnlockAvailable: false
 };
 const routeModes = {
-  auto: { label: 'Auto', title: 'Auto-Smart Cascade', icon: 'route', description: 'Uses enabled cloud providers for heavier work. It can fall back to Local Ollama.' },
+  auto: { label: 'Auto', title: 'Auto-Smart Cascade', icon: 'route', description: 'Tries enabled cloud providers for eligible prompts, including quick chats, and can fall back to Local Ollama.' },
   turbo: { label: 'Turbo', title: 'Cloud Turbo', icon: 'bolt', description: 'Starts with the fastest observed enabled provider. Private inputs remain local.' },
   offline: { label: 'Offline', title: '100% Offline Vault', icon: 'shield', description: 'Uses Local Ollama and disables web requests and network extensions for this turn.' }
 };
 let stopping = null;
+let unlockingThread = null;
 const expandedProjects = new Map();
 let latestSearch = 0;
 let latestThread = 0;
@@ -194,10 +195,11 @@ function updateRouting() {
   byId('routing-label').textContent = config.label;
   byId('routing-icon').setAttribute('href', `#icon-${config.icon}`);
   updateWebAvailability();
+  renderCloudHistory();
 }
 
 function updateWebAvailability() {
-  const localOnly = state.settings.routing_mode === 'offline' || state.thread?.private_locked === true;
+  const localOnly = state.settings.routing_mode === 'offline' || state.thread?.private_locked === true && !state.thread.cloud_override;
   for (const id of ['web-toggle', 'urls-toggle', 'research-toggle']) byId(id).disabled = localOnly;
   if (localOnly) {
     resetWebInputs();
@@ -262,7 +264,8 @@ function threadListItem(thread) {
     const locked = icon('shield');
     locked.classList.add('thread-vault-icon');
     item.append(locked);
-    item.title = `${label} · Private Vault Thread (Local Locked)`;
+    const privacy = thread.cloud_override ? 'Private history kept local' : 'Private Vault Thread (Local Locked)';
+    item.title = `${label} · ${privacy}`;
   }
   if (String(thread.id) === String(state.thread?.id)) item.setAttribute('aria-current', 'true');
   item.addEventListener('click', () => openThread(thread.id).catch(report));
@@ -305,11 +308,12 @@ async function loadProjects() {
 async function loadThreads() {
   const current = ++latestSearch;
   const query = byId('history-query').value.trim();
+  const visibleThread = state.thread;
   const threads = listFrom(await api(`/threads${query ? `?q=${encodeURIComponent(query)}` : ''}`), 'threads');
   if (current !== latestSearch) return;
   state.threads = threads;
   const currentThread = threads.find(({ id }) => id === state.thread?.id);
-  if (currentThread?.private_locked && !state.thread.private_locked) markThreadPrivate(currentThread.id);
+  if (currentThread && state.thread === visibleThread) updateThreadPrivacy(currentThread.id, currentThread);
   else renderThreads();
 }
 
@@ -317,18 +321,67 @@ function renderThreadHeader() {
   byId('thread-title').textContent = state.thread?.title || 'New chat';
   byId('thread-menu').hidden = !state.thread;
   byId('thread-vault-badge').hidden = state.thread?.private_locked !== true;
+  byId('thread-vault-label').textContent = state.thread?.cloud_override ? 'Private history kept local' : 'Private Vault Thread (Local Locked)';
   updateWebAvailability();
+  renderCloudHistory();
   renderThreads();
 }
 
-function markThreadPrivate(id) {
+function updateThreadPrivacy(id, data) {
   const listed = state.threads.find((thread) => thread.id === id);
-  const listingChanged = listed && !listed.private_locked;
-  if (listingChanged) listed.private_locked = true;
-  if (state.thread?.id === id && state.thread.private_locked !== true) {
-    state.thread.private_locked = true;
-    renderThreadHeader();
-  } else if (listingChanged) renderThreads();
+  const patch = {};
+  if (data.private_locked) patch.private_locked = true;
+  if (data.quarantined) patch.quarantined = true;
+  if (typeof data.cloud_override === 'boolean') patch.cloud_override = data.cloud_override;
+  if (listed) Object.assign(listed, patch);
+  if (state.thread?.id !== id) return renderThreads();
+  if (typeof data.cloud_unlock_available === 'boolean') state.historyUnlockAvailable = data.cloud_unlock_available;
+  if (Object.keys(patch).some((key) => patch[key] !== state.thread[key])) {
+    state.thread = { ...state.thread, ...patch };
+  }
+  renderThreadHeader();
+}
+
+function renderCloudHistory() {
+  const thread = state.thread;
+  const button = byId('cloud-unlock');
+  const banner = byId('cloud-history-banner');
+  const hasPrivateHistory = thread && (thread.private_locked || thread.quarantined || state.historyUnlockAvailable ||
+    state.messages.some((message) => message.cloud_safe === false));
+  const unlocked = thread?.cloud_override === true;
+  banner.hidden = !hasPrivateHistory && !unlocked;
+  if (banner.hidden) return;
+  byId('cloud-history-title').textContent = unlocked ? 'Cloud routing unlocked' : 'Cloud routing blocked by chat history';
+  const offline = state.settings.routing_mode === 'offline';
+  let scope = unlocked ? 'New eligible prompts can use cloud models.' : 'New eligible prompts can use cloud models after unlocking.';
+  if (offline) scope = unlocked ? 'Offline Vault keeps new prompts local.' : 'Switch to Auto or Turbo to unlock cloud routing.';
+  byId('cloud-history-description').textContent = `${scope} Earlier private context stays local.`;
+  button.hidden = unlocked;
+  button.disabled = offline || Boolean(state.generation) || unlockingThread !== null;
+  button.textContent = unlockingThread === thread.id ? 'Unlocking…' : 'Unlock Cloud Routing';
+}
+
+async function unlockCloudRouting() {
+  const threadId = state.thread?.id;
+  if (!threadId || unlockingThread !== null || state.generation || state.settings.routing_mode === 'offline') return;
+  unlockingThread = threadId;
+  updateGenerating(false);
+  try {
+    const { thread } = await api(`/threads/${encodeURIComponent(threadId)}/cloud-unlock`, { method: 'POST' });
+    const index = state.threads.findIndex(({ id }) => id === threadId);
+    if (index >= 0) state.threads[index] = thread;
+    if (state.thread?.id === threadId) {
+      state.thread = thread;
+      state.historyUnlockAvailable = false;
+      renderThreadHeader();
+      byId('message').focus();
+    }
+  } catch (error) {
+    report(error);
+  } finally {
+    unlockingThread = null;
+    updateGenerating(Boolean(state.generation));
+  }
 }
 
 function showConversation() {
@@ -386,6 +439,7 @@ function resetWebInputs() {
 function clearThread() {
   ++latestThread;
   state.thread = null;
+  state.historyUnlockAvailable = false;
   state.documents = [];
   state.messages = [];
   resetWebInputs();
@@ -405,6 +459,7 @@ async function openThread(id) {
   const payload = await api(`/threads/${id}`);
   if (request !== latestThread || state.generation) return;
   state.thread = payload.thread || payload;
+  state.historyUnlockAvailable = false;
   state.documents = payload.documents || [];
   state.messages = payload.messages || [];
   resetWebInputs();
@@ -521,7 +576,15 @@ function renderSources(target, sources = []) {
   target.hidden = !target.childElementCount;
 }
 
-function renderRoute(target, route, fallback = '') {
+function renderRoute(target, route, fallback = '', quarantine = '') {
+  const openNotes = new Set([...target.querySelectorAll('.route-note[open]')].map((note) => note.dataset.note));
+  const addNote = (name, text, style = '') => {
+    if (typeof text !== 'string' || !text) return;
+    const note = element('details', { className: `route-note ${style}`, open: openNotes.has(name) },
+      element('summary', { textContent: name }), element('p', { textContent: text }));
+    note.dataset.note = name;
+    target.append(note);
+  };
   target.replaceChildren();
   if (route) {
     const name = route.label || route.provider || 'Inference';
@@ -529,10 +592,10 @@ function renderRoute(target, route, fallback = '') {
     const badge = element('span', { className: route.privacy_lock ? 'route-result private' : 'route-result' },
       icon(route.privacy_lock ? 'shield' : route.provider === 'ollama' || route.provider === 'local' ? 'models' : 'cloud'), label);
     target.append(badge);
-    if (route.reason && typeof route.reason === 'string') target.append(element('span', { textContent: route.reason }));
-    if (route.fallback_reason) target.append(element('span', { className: 'route-fallback', textContent: route.fallback_reason }));
+    addNote(route.privacy_lock ? 'Private context' : 'Routing details', route.reason);
   }
-  if (fallback) target.append(element('span', { className: 'route-fallback', textContent: fallback }));
+  addNote('Fallback', [...new Set([route?.fallback_reason, fallback].filter(Boolean))].join('\n'), 'route-fallback');
+  addNote('Quarantined content', quarantine || route?.quarantine_notice, 'route-quarantine');
   target.hidden = !target.childElementCount;
 }
 
@@ -543,18 +606,16 @@ function renderResearch(target, data) {
   target.hidden = false;
 }
 
-function addMessageArtifacts(target, content, key) {
-  const artifacts = findArtifacts(content, key);
+function addMessageArtifacts(target, artifacts) {
   target.replaceChildren();
   state.artifacts = [...state.artifacts.filter((artifact) => !artifacts.some(({ key }) => key === artifact.key)), ...artifacts];
   for (const artifact of artifacts) {
-    const open = button(`Open ${artifact.name}`, 'artifact-link');
-    open.replaceChildren(icon('code'), artifact.name);
+    const open = button(`Open ${artifact.name}`, 'artifact-link', 'code');
+    open.append(artifact.name);
     open.addEventListener('click', () => workbench.openArtifact(artifact.key));
     target.append(open);
   }
   target.hidden = !artifacts.length;
-  return artifacts;
 }
 
 function appendMessage(message, key = crypto.randomUUID(), pending = false) {
@@ -572,10 +633,12 @@ function appendMessage(message, key = crypto.randomUUID(), pending = false) {
   const activity = element('div');
   if (assistant) {
     row.append(element('img', { src: '/static/logo.svg', alt: '' }));
-    renderMarkdown(markdown, message.content || (message.interrupted ? 'The reply stopped before it produced text.' : ''), pending, message.sources);
+    const raw = message.content || (message.interrupted ? 'The reply stopped before it produced text.' : '');
+    const result = pending || message.interrupted ? { text: raw, artifacts: [] } : analyzeArtifacts(raw, key);
+    renderMarkdown(markdown, result.text, pending, message.sources);
     renderSources(sources, message.sources);
     if (message.route) renderRoute(routing, message.route);
-    if (!pending && !message.interrupted) addMessageArtifacts(artifacts, message.content || '', key);
+    if (result.artifacts.length) addMessageArtifacts(artifacts, result.artifacts);
   } else {
     markdown.textContent = message.content;
   }
@@ -674,8 +737,9 @@ function updateGenerating(active) {
   send.name = active ? 'stop' : 'send';
   send.setAttribute('aria-label', label);
   send.title = label;
-  send.disabled = !active && state.uploads > 0;
+  send.disabled = !active && (state.uploads > 0 || unlockingThread === state.thread?.id);
   byId('composer-status').textContent = active ? 'Generating…' : state.uploads ? 'Indexing documents…' : 'Enter to send · Shift + Enter for a new line';
+  renderCloudHistory();
 }
 
 function stopWork(quiet = false) {
@@ -708,7 +772,7 @@ async function sendMessage(event) {
   event.preventDefault();
   if (stopping) return;
   if (state.generation) return stopWork();
-  if (state.uploads) return;
+  if (state.uploads || unlockingThread === state.thread?.id) return;
   const input = byId('message');
   const content = input.value.trim();
   if (!content) return;
@@ -763,6 +827,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
   let shownSources = interrupted?.sources || [];
   let route;
   let fallback = '';
+  let quarantine = '';
   let frame = 0;
   try {
     thread = await ensureThread();
@@ -803,7 +868,9 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
         total += data.content || '';
         if (!frame) frame = requestAnimationFrame(() => {
           frame = 0;
-          renderMarkdown(assistant.markdown, total, true, shownSources);
+          const draft = analyzeArtifacts(total, assistant.key, true);
+          renderMarkdown(assistant.markdown, draft.text || (draft.artifacts.length ? ' ' : ''), true, shownSources);
+          workbench.updateStreamingArtifacts(draft.artifacts);
           scrollToLatest();
         });
       } else if (type === 'sources') {
@@ -811,16 +878,20 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
         renderSources(assistant.sources, shownSources);
       } else if (type === 'route') {
         route = data;
-        if (data.private_locked) markThreadPrivate(thread.id);
-        renderRoute(assistant.routing, route, fallback);
+        updateThreadPrivacy(thread.id, data);
+        renderRoute(assistant.routing, route, fallback, quarantine);
       } else if (type === 'privacy') {
-        if (data.private_locked) markThreadPrivate(thread.id);
+        updateThreadPrivacy(thread.id, data);
+      } else if (type === 'notice' || type === 'quarantine') {
+        quarantine = data.message || data.summary || 'Untrusted reference material is available for synthesis only.';
+        renderRoute(assistant.routing, route, fallback, quarantine);
       } else if (type === 'reset') {
         if (frame) cancelAnimationFrame(frame);
         frame = 0;
         total = previousContent;
+        workbench.clearStreamingArtifacts();
         fallback = data.message || data.reason || 'Trying the next available model.';
-        renderRoute(assistant.routing, route, fallback);
+        renderRoute(assistant.routing, route, fallback, quarantine);
         renderMarkdown(assistant.markdown, total, true);
       } else if (type === 'research') {
         renderResearch(assistant.research, data);
@@ -832,7 +903,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
       } else if (type === 'warning') {
         if (route && route.provider !== 'ollama' && route.provider !== 'local' && data.message) {
           fallback = data.message;
-          renderRoute(assistant.routing, route, fallback);
+          renderRoute(assistant.routing, route, fallback, quarantine);
         } else notice(data.message || 'A workspace step failed.', true);
       } else if (type === 'done') {
         if (data.message && typeof data.message === 'object') {
@@ -857,6 +928,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
     else report(error);
   } finally {
     if (frame) cancelAnimationFrame(frame);
+    workbench.clearStreamingArtifacts();
     byId('approvals').replaceChildren();
     byId('approvals').hidden = true;
     if (thread && assistant && !complete && !persisted) {
@@ -884,21 +956,26 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
           route, interrupted: persisted?.interrupted ?? !complete };
         if (interrupted) state.messages[state.messages.length - 1] = message;
         else state.messages.push(message);
-        renderMarkdown(assistant.markdown, localContent || 'The reply stopped before it produced text.', false, message.sources);
+        const raw = localContent || 'The reply stopped before it produced text.';
+        const result = message.interrupted ? { text: raw, artifacts: [] } : analyzeArtifacts(raw, assistant.key);
+        renderMarkdown(assistant.markdown, result.text, false, message.sources);
         renderSources(assistant.sources, message.sources);
         renderInterruption(assistant, message);
         if (!message.interrupted) {
-          const artifacts = addMessageArtifacts(assistant.artifacts, localContent, assistant.key);
+          const { artifacts } = result;
+          addMessageArtifacts(assistant.artifacts, artifacts);
           if (artifacts.length) workbench.openArtifact(artifacts.find(({ extension }) => extension === 'html')?.key || artifacts[0].key);
           if (state.speaking) readAloud(localContent, state.status.voice?.tts).catch(report);
         }
       }
     }
+    renderCloudHistory();
     if (state.thread) {
       const threadId = state.thread.id;
+      const visibleThread = state.thread;
       api(`/threads/${threadId}`).then((payload) => {
-        if (!state.generation && state.thread?.id === threadId && payload.thread) {
-          state.thread = { ...payload.thread, private_locked: Boolean(payload.thread.private_locked || state.thread.private_locked) };
+        if (!state.generation && state.thread === visibleThread && payload.thread) {
+          state.thread = { ...payload.thread, private_locked: Boolean(payload.thread.private_locked || visibleThread.private_locked) };
           renderThreadHeader();
         }
       }).catch(report);
@@ -922,7 +999,7 @@ async function uploadDocuments(files) {
       body.append('file', file);
       try {
         const payload = await api(`/threads/${thread.id}/documents`, { method: 'POST', body });
-        if (payload.private_locked) markThreadPrivate(thread.id);
+        if (payload.private_locked) updateThreadPrivacy(thread.id, payload);
         if (state.thread?.id !== thread.id) continue;
         state.documents.push(payload.document || payload);
         renderAttachments();
@@ -1364,6 +1441,7 @@ const workbench = createWorkbench({
 });
 
 function initEvents() {
+  byId('cloud-unlock').addEventListener('click', unlockCloudRouting);
   byId('new-thread').addEventListener('click', newChat);
   byId('new-project').addEventListener('click', () => projectDialog());
   byId('extension-badge').addEventListener('click', connectionsHub.open);

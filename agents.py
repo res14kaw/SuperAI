@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from agent import coding_events, parse_model_output
+from agent import coding_events, has_private_connection_data, parse_model_output
 from connections_hub import ConnectionError
 from ollama_client import OllamaError
 
@@ -25,15 +25,19 @@ def stage(agent, status, summary):
     return {"agent": agent, "status": status, "summary": summary}
 
 
-async def plan_task(ollama, model, message, settings, available_roles):
-    prompt = [{"role": "system", "content": (
+async def plan_task(ollama, model, message, settings, available_roles, *, identity_prompt=""):
+    instructions = (
         "Plan the user's task in one to six plain action steps, within the available roles. "
         "Keep straightforward work to one to three steps. Each step should describe observable work, "
         "with no private deliberation. Use focus 'connections' if the task only needs enabled connected tools, "
         "'workspace' for local files and scripts, 'mixed' when it needs both, or 'answer' to answer from context. "
         "This pass only returns the plan as JSON. Available roles: "
         + ", ".join(available_roles)
-    )}, {"role": "user", "content": message[:3000]}]
+    )
+    if identity_prompt.strip():
+        identity = identity_prompt.encode("utf-8")[:min(6000, settings["num_ctx"] // 2)].decode("utf-8", "ignore")
+        instructions = f"{identity}\n\n{instructions}"
+    prompt = [{"role": "system", "content": instructions}, {"role": "user", "content": message[:3000]}]
     payload = ollama.chat_payload(model, prompt, settings, stream=False, schema=Plan.model_json_schema())
     payload["options"]["num_predict"] = min(450, payload["options"]["num_predict"])
     try:
@@ -75,8 +79,6 @@ async def connected_events(hub, approvals, advertised, step, cancellation=None, 
         return
     yield "stage", stage("Connected Extensions", "running", f"Preparing {step.tool.replace('_', ' ')} via {label}.")
     try:
-        if step.tool == "push_pr" and lock_private and lock_private():
-            yield "privacy", {"private_locked": True}
         prepared = await asyncio.to_thread(hub.prepare, step.connection_id, step.tool, step.arguments)
         approved = False
         if prepared.needs_approval:
@@ -94,25 +96,26 @@ async def connected_events(hub, approvals, advertised, step, cancellation=None, 
                 yield "stage", stage("Connected Extensions", "skipped", "The external action was declined or expired.")
                 yield "extension_result", {"denied": True, "error": "No approval was granted. Do not repeat this action."}
                 return
-        if step.tool in {"read_email", "send_email", "list_events", "create_reminder"} and lock_private and lock_private():
-            yield "privacy", {"private_locked": True}
-
         def dispatch():
             if cancellation is not None and cancellation.cancelled:
-                return {"error": "Stopped before the connected action started.", "cancelled": True}
-            return hub.execute(prepared, approved=approved)
+                return {"error": "Stopped before the connected action started.", "cancelled": True}, False
+            result = hub.execute(prepared, approved=approved)
+            lock_changed = bool(lock_private and has_private_connection_data(step.tool, result) and lock_private())
+            return result, lock_changed
 
-        result = await asyncio.to_thread(dispatch)
+        result, lock_changed = await asyncio.to_thread(dispatch)
     except ConnectionError as exc:
         yield "stage", stage("Connected Extensions", "failed", f"{label} could not complete the action.")
         yield "extension_result", {"error": str(exc)}
         return
+    if lock_changed:
+        yield "privacy", {"private_locked": True}
     yield "stage", stage("Connected Extensions", "done", f"{label} completed {step.tool.replace('_', ' ')}.")
     yield "extension_result", result
 
 
 async def swarm_events(ollama, workspace, approvals, hub, model, messages, settings, current_mode, plan, specs,
-                       **controls) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+                       *, lock_private=None, **controls) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     focused = connection_focus(plan, specs, messages[-1]["content"])
     task_instructions = "Approved task scope is the user's request. Use this working plan:\n" + "\n".join(
         f"{index}. {step}" for index, step in enumerate(plan.steps, 1)
@@ -122,8 +125,7 @@ async def swarm_events(ollama, workspace, approvals, hub, model, messages, setti
         advertised = {(item["connection_id"], item["action"]): item["connection_label"] for item in specs}
 
         def dispatch_extension(step):
-            return connected_events(hub, approvals, advertised, step, controls.get("cancellation"),
-                                    controls.get("lock_private"))
+            return connected_events(hub, approvals, advertised, step, controls.get("cancellation"), lock_private)
 
         extension_handler = dispatch_extension
         task_instructions += ("\n\nEnabled connected tools for this request. For an extension action, populate the exact "

@@ -41,12 +41,16 @@ export function createWorkbench(deps) {
   let lastFileRequest = 0;
   let reviewedEdit = null;
   let wholeWorkspaceDiff = false;
+  let streamedArtifacts = [];
+  let beforeStreaming = null;
+  let followStreaming = false;
   const drafts = new Map();
 
   function currentArtifact() {
-    const artifacts = getArtifacts();
+    const artifacts = [...getArtifacts(), ...streamedArtifacts];
     const item = currentFile?.key === selected ? currentFile : artifacts.find(({ key }) => key === selected) || artifacts.at(-1);
     if (!item) return null;
+    if (item.streaming) return item;
     const revised = drafts.get(item.key);
     return { ...item, code: revised ?? item.code, baseCode: item.code, dirty: revised != null && revised !== item.code };
   }
@@ -68,10 +72,50 @@ export function createWorkbench(deps) {
   }
 
   function openArtifact(key) {
+    followStreaming = false;
     selected = key;
     const artifact = currentArtifact();
-    tab = artifact && browserKinds.has(artifact.extension) ? 'preview' : 'source';
+    tab = artifact && !artifact.streaming && browserKinds.has(artifact.extension) ? 'preview' : 'source';
     setOpen(true);
+  }
+
+  function updateStreamingArtifacts(artifacts) {
+    if (!artifacts.length) return;
+    const previous = streamedArtifacts;
+    streamedArtifacts = artifacts.map((artifact) => ({ ...artifact, streaming: true }));
+    if (!previous.length) {
+      beforeStreaming = { selected, tab, open };
+      followStreaming = true;
+      selected = streamedArtifacts.at(-1).key;
+      tab = 'source';
+      setOpen(true);
+      return;
+    }
+    if (!open || !['source', 'preview'].includes(tab)) return;
+    if (!streamedArtifacts.some(({ key }) => key === selected)) return;
+    const current = byId('streaming-code');
+    const sameChoices = previous.length === streamedArtifacts.length && previous.every(({ key, name }, i) =>
+      key === streamedArtifacts[i].key && name === streamedArtifacts[i].name);
+    if (current && sameChoices) {
+      const atEnd = current.scrollHeight - current.scrollTop - current.clientHeight < 24;
+      current.textContent = currentArtifact().code;
+      if (atEnd) current.scrollTop = current.scrollHeight;
+    } else {
+      if (followStreaming) selected = streamedArtifacts.at(-1).key;
+      render();
+    }
+  }
+
+  function clearStreamingArtifacts() {
+    const wasStreaming = streamedArtifacts.some(({ key }) => key === selected);
+    streamedArtifacts = [];
+    followStreaming = false;
+    if (wasStreaming && beforeStreaming) {
+      selected = beforeStreaming.selected;
+      tab = beforeStreaming.tab;
+      if (open) setOpen(beforeStreaming.open);
+    } else if (open && beforeStreaming) render();
+    beforeStreaming = null;
   }
 
   function reset() {
@@ -80,6 +124,9 @@ export function createWorkbench(deps) {
     currentFile = null;
     terminal = '';
     reviewedEdit = null;
+    streamedArtifacts = [];
+    beforeStreaming = null;
+    followStreaming = false;
     ++lastFileRequest;
     drafts.clear();
     setOpen(false);
@@ -95,6 +142,13 @@ export function createWorkbench(deps) {
       else drafts.set(artifact.key, editor.value);
     });
     target.replaceChildren(editor);
+  }
+
+  function renderStreamingCode(target, artifact) {
+    const code = element('pre', { id: 'streaming-code', className: 'streaming-code', textContent: artifact.code, tabIndex: 0 });
+    code.setAttribute('aria-label', `Streaming ${artifact.name}`);
+    target.replaceChildren(element('section', { className: 'streaming-artifact' },
+      element('p', { className: 'streaming-artifact-label', textContent: 'Streaming code', role: 'status' }), code));
   }
 
   async function readFile(file) {
@@ -256,12 +310,16 @@ export function createWorkbench(deps) {
     if (!displayable) return;
     selected = artifact.key;
     const select = byId('artifact-select');
-    const choices = currentFile ? [...getArtifacts(), currentFile] : getArtifacts();
+    const choices = [...getArtifacts(), ...(currentFile ? [currentFile] : []), ...streamedArtifacts];
     select.replaceChildren(...choices.map(({ name, label, key }) => new Option(`${name} · ${label}`, key)));
     select.value = artifact.key;
-    byId('artifact-save').disabled = saving;
-    byId('artifact-run').disabled = busy || !browserKinds.has(artifact.extension) && !artifact.runnable && !['py', 'bat'].includes(artifact.extension);
-    if (tab === 'source') {
+    byId('artifact-save').disabled = saving || Boolean(artifact.streaming);
+    byId('artifact-copy').disabled = Boolean(artifact.streaming);
+    byId('artifact-download').disabled = Boolean(artifact.streaming);
+    byId('artifact-run').disabled = Boolean(artifact.streaming) || busy || !browserKinds.has(artifact.extension) && !artifact.runnable && !['py', 'bat'].includes(artifact.extension);
+    if (artifact.streaming) {
+      renderStreamingCode(target, artifact);
+    } else if (tab === 'source') {
       renderEditor(target, artifact);
     } else if (browserKinds.has(artifact.extension) || ['py', 'bat'].includes(artifact.extension)) {
       Promise.resolve(approvedPreview || withLinkedAssets(artifact)).then((prepared) => {
@@ -331,7 +389,7 @@ export function createWorkbench(deps) {
   }
 
   async function executeArtifact(artifact, approve) {
-    if (busy) return;
+    if (busy || artifact.streaming) return;
     busy = true;
     selectTab('terminal');
     pushOutput(`Running ${artifact.path || artifact.name}`);
@@ -352,13 +410,13 @@ export function createWorkbench(deps) {
       pushOutput('Run failed', error.message);
     } finally {
       busy = false;
-      if (open && (tab === 'source' || tab === 'preview')) byId('artifact-run').disabled = false;
+      if (open && (tab === 'source' || tab === 'preview')) byId('artifact-run').disabled = Boolean(currentArtifact()?.streaming);
     }
   }
 
   async function runArtifact() {
     const artifact = currentArtifact();
-    if (!artifact || busy) return;
+    if (!artifact || artifact.streaming || busy) return;
     const sandbox = artifact.runnable || ['py', 'bat'].includes(artifact.extension);
     if (!sandbox && !browserKinds.has(artifact.extension)) return;
     const execute = (approved, prepared) => sandbox ? executeArtifact(artifact, approved) : selectTab('preview', true, prepared);
@@ -401,13 +459,13 @@ export function createWorkbench(deps) {
       else render();
     } finally {
       saving = false;
-      byId('artifact-save').disabled = false;
+      byId('artifact-save').disabled = Boolean(currentArtifact()?.streaming);
     }
   }
 
   function saveArtifact() {
     const artifact = currentArtifact();
-    if (!artifact || saving) return;
+    if (!artifact || artifact.streaming || saving) return;
     if (artifact.path) {
       saveFile(artifact, artifact.path).catch(report);
       return;
@@ -453,6 +511,7 @@ export function createWorkbench(deps) {
       event.currentTarget.title = label;
     });
     byId('artifact-select').addEventListener('change', (event) => {
+      followStreaming = false;
       selected = event.target.value;
       render();
     });
@@ -467,11 +526,11 @@ export function createWorkbench(deps) {
     byId('workspace-undo').addEventListener('click', undoEdit);
     byId('artifact-copy').addEventListener('click', () => {
       const artifact = currentArtifact();
-      if (artifact) navigator.clipboard.writeText(artifact.code).then(() => notice('Artifact copied.')).catch(report);
+      if (artifact && !artifact.streaming) navigator.clipboard.writeText(artifact.code).then(() => notice('Artifact copied.')).catch(report);
     });
     byId('artifact-download').addEventListener('click', () => {
       const artifact = currentArtifact();
-      if (artifact) startDownload(new Blob([artifact.code], { type: 'text/plain;charset=utf-8' }), artifact.name);
+      if (artifact && !artifact.streaming) startDownload(new Blob([artifact.code], { type: 'text/plain;charset=utf-8' }), artifact.name);
     });
     byId('artifact-save').addEventListener('click', saveArtifact);
     byId('artifact-run').addEventListener('click', () => runArtifact().catch(report));
@@ -480,7 +539,7 @@ export function createWorkbench(deps) {
   }
 
   return {
-    bind, reset, openArtifact, noteTool,
+    bind, reset, openArtifact, noteTool, updateStreamingArtifacts, clearStreamingArtifacts,
     isRunning: () => busy,
     noteStop: (count) => pushOutput(`Stopped ${count} workspace ${count === 1 ? 'process' : 'processes'}.`)
   };

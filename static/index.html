@@ -109,7 +109,7 @@
           <div class="chat-heading">
             <div class="thread-heading-meta">
               <h1 id="thread-title">New chat</h1>
-              <div class="thread-vault-badge" id="thread-vault-badge" role="status" hidden><svg class="icon" aria-hidden="true"><use href="#icon-shield"></use></svg><span>Private Vault Thread (Local Locked)</span></div>
+              <div class="thread-vault-badge" id="thread-vault-badge" role="status" hidden><svg class="icon" aria-hidden="true"><use href="#icon-shield"></use></svg><span id="thread-vault-label">Private Vault Thread (Local Locked)</span></div>
             </div>
             <button class="icon-button title-menu" id="thread-menu" aria-label="Chat options" title="Chat options" hidden><svg class="icon"><use href="#icon-more"></use></svg></button>
           </div>
@@ -143,6 +143,11 @@
               <div id="notices" class="notices" role="status" aria-live="polite" hidden></div>
               <div id="reminders" class="reminders" aria-label="Due reminders" aria-live="polite" hidden></div>
               <div id="approvals" class="approvals" hidden></div>
+              <section id="cloud-history-banner" class="cloud-history-banner" aria-label="Cloud routing and private history" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#icon-shield"></use></svg>
+                <div><strong id="cloud-history-title" role="status"></strong><p id="cloud-history-description"></p></div>
+                <button type="button" id="cloud-unlock" class="button" aria-describedby="cloud-history-description">Unlock Cloud Routing</button>
+              </section>
               <form id="chat-form" class="composer">
                 <div id="attachments" class="attachments" hidden></div>
                 <div class="composer-context">

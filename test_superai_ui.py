@@ -81,6 +81,12 @@ class BrowserOllama:
         if "published fixture after removal" in prompt:
             yield {"message": {"content": "This thread stayed local after removal."}, "done": True}
             return
+        if "Summarize the report without tools" in prompt:
+            yield {"message": {"content": "The report was summarized locally."}, "done": True}
+            return
+        if "Show an unfinished code fixture" in prompt:
+            yield {"message": {"content": f"The code was left unfinished.\n\n{FENCE}python unfinished.py\nprint('unclosed fixture')"}, "done": True}
+            return
         answer = "\n\n".join([
             "Browser workspace **fixture**.",
             "<em>Raw markup fixture</em>",
@@ -88,9 +94,13 @@ class BrowserOllama:
             FENCE + 'css style.css\nbody { background: rgb(23, 45, 67); }\n' + FENCE,
             FENCE + 'js app.js\nwindow.addEventListener("load", () => { document.getElementById("fixture-action").onclick = function () { this.textContent="Changed"; }; });\n' + FENCE,
         ])
-        yield {"message": {"content": answer[:35]}, "done": False}
-        await asyncio.sleep(.12)
-        yield {"message": {"content": answer[35:]}, "done": True}
+        html_split = answer.index("<button")
+        css_split = answer.index("\n" + FENCE, answer.index("body {"))
+        yield {"message": {"content": answer[:html_split]}, "done": False}
+        await asyncio.sleep(1.3)
+        yield {"message": {"content": answer[html_split:css_split]}, "done": False}
+        await asyncio.sleep(1.3)
+        yield {"message": {"content": answer[css_split:]}, "done": True}
 
 def authenticate_browser(page, expect, browser_error, root, bootstrap):
     launch_errors = []
@@ -209,7 +219,11 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     research.click()
     draft.fill("Compare the published release notes for Example Project and provide a research report.")
     send.click()
+    draft_code = page.get_by_label("Streaming temporary.py", exact=True)
+    expect(draft_code).to_contain_text("fallback fixture")
     expect(page.locator(".message-routing").get_by_text("OpenRouter", exact=False)).to_be_visible()
+    expect(draft_code).not_to_be_visible()
+    expect(page.get_by_role("complementary", name="Workbench")).not_to_be_visible()
     expect(page.locator(".route-fallback")).to_contain_text("Groq Cloud")
     source = page.get_by_role("link", name="[1] Primary fixture", exact=True)
     expect(source).to_have_attribute("href", "https://example.com/release")
@@ -219,6 +233,17 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(page.get_by_text("Partial draft from the first provider", exact=False)).not_to_be_visible()
     assert cloud_calls == ["groq", "openrouter"]
 
+    agent.click()
+    draft.fill("Summarize the report without tools.")
+    send.click()
+    expect(page.get_by_text("The report was summarized locally.", exact=True)).to_be_visible()
+    quarantined = page.locator(".route-quarantine")
+    expect(quarantined.locator("summary")).to_have_text("Quarantined content")
+    expect(page.locator(".markdown").get_by_text("Tools paused for quarantined content")).not_to_be_visible()
+    quarantined.locator("summary").click()
+    expect(quarantined.get_by_text("Tools paused for quarantined content", exact=True)).to_be_visible()
+    agent.click()
+
     page.get_by_role("button", name="New chat", exact=True).click()
     select_routing("Auto", "Cloud Turbo", "Turbo")
     vault_badge = page.get_by_text("Private Vault Thread (Local Locked)", exact=True)
@@ -226,11 +251,12 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     page.locator("#document-input").set_input_files({"name": "test-notes.txt", "mimeType": "text/plain", "buffer": b"My notes say to keep this local."})
     expect(send).to_be_disabled()
     expect(page.get_by_text("test-notes.txt", exact=True)).to_be_visible()
-    expect(vault_badge).to_be_visible()
-    expect(research).to_be_disabled()
+    expect(vault_badge).not_to_be_visible()
     draft.fill("Summarize my uploaded notes.")
     send.click()
     expect(page.get_by_text("This answer stayed local.", exact=True)).to_be_visible()
+    expect(vault_badge).to_be_visible()
+    expect(research).to_be_disabled()
     expect(page.locator(".route-result.private")).to_contain_text("Local Ollama")
     expect(send).to_be_visible()
     assert cloud_calls == ["groq", "openrouter"]
@@ -245,6 +271,36 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(page.get_by_text("This thread stayed local after removal.", exact=True)).to_be_visible()
     expect(send).to_be_visible()
     assert cloud_calls == ["groq", "openrouter"]
+
+    unlock = page.get_by_role("button", name="Unlock Cloud Routing", exact=True)
+    expect(unlock).to_be_enabled()
+    expect(unlock).to_have_accessible_description("New eligible prompts can use cloud models after unlocking. Earlier private context stays local.")
+    with page.expect_response(lambda item: item.url.endswith("/cloud-unlock") and item.request.method == "POST") as unlocked:
+        unlock.click()
+    thread = unlocked.value.json()["thread"]
+    assert thread["cloud_override"] and thread["private_locked"]
+    expect(page.get_by_text("Cloud routing unlocked", exact=True)).to_be_visible()
+    expect(unlock).not_to_be_visible()
+    expect(draft).to_be_focused()
+    page.reload()
+    expect(page.get_by_text("Cloud routing unlocked", exact=True)).to_be_visible()
+    expect(research).to_be_enabled()
+    draft.fill("Compare the published pricing example for the stateless browser fixture.")
+    send.click()
+    expect(page.get_by_text("This public prompt used the cloud.", exact=True)).to_be_visible()
+    expect(page.locator(".route-result").last).to_contain_text("OpenRouter")
+    expect(send).to_be_visible()
+    calls_after_unlock = list(cloud_calls)
+    page.locator("#document-input").set_input_files({"name": "more-notes.txt", "mimeType": "text/plain", "buffer": b"Uploaded notes after unlocking belong only on this computer."})
+    expect(page.get_by_text("more-notes.txt", exact=True)).to_be_visible()
+    expect(page.get_by_text("Cloud routing unlocked", exact=True)).to_be_visible()
+    draft.fill("Summarize my uploaded notes again.")
+    send.click()
+    expect(page.get_by_text("This answer stayed local.", exact=True).last).to_be_visible()
+    expect(vault_badge).to_be_visible()
+    expect(unlock).to_be_enabled()
+    expect(research).to_be_disabled()
+    assert cloud_calls == calls_after_unlock
     page.get_by_role("button", name="New chat", exact=True).click()
     expect(vault_badge).not_to_be_visible()
 
@@ -401,7 +457,13 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
     expect(page.get_by_text("<em>Raw markup fixture</em>", exact=True)).to_be_visible()
     assert page.locator(".markdown em").count() == 0
     expect(page.get_by_role("complementary", name="Workbench")).to_be_visible()
+    expect(page.get_by_label("Streaming app.html", exact=True)).to_contain_text("<h1>Live app fixture</h1>")
+    expect(page.get_by_role("button", name="Run artifact", exact=True)).to_be_disabled()
+    expect(page.get_by_role("button", name="Save to workspace", exact=True)).to_be_disabled()
+    expect(page.locator("#artifact-view iframe")).to_have_count(0)
+    expect(page.get_by_label("Streaming style.css", exact=True)).to_contain_text("background: rgb(23, 45, 67)")
     expect(page.locator('#artifact-view iframe')).to_have_attribute('data-preview-state', 'ready')
+    expect(page.locator(".markdown pre")).to_have_count(0)
     iframe = page.frame_locator("#artifact-view iframe")
     expect(iframe.get_by_role("heading", name="Live app fixture")).to_be_visible()
     assert iframe.get_by_role("button", name="Change text").get_attribute("onclick") is None
@@ -489,6 +551,13 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
 
     page.keyboard.press("Control+n")
     expect(page.get_by_role("heading", name="What are we making?")).to_be_visible()
+    page.locator("#message").fill("Show an unfinished code fixture")
+    page.get_by_role("button", name="Send message", exact=True).click()
+    expect(page.get_by_text("The code was left unfinished.", exact=True)).to_be_visible()
+    expect(page.locator(".markdown pre")).to_contain_text("print('unclosed fixture')")
+    expect(page.locator(".artifact-link")).to_have_count(0)
+    expect(page.get_by_role("complementary", name="Workbench")).not_to_be_visible()
+    page.keyboard.press("Control+n")
     page.get_by_role("button", name="Toggle sidebar").click()
     expect(page.get_by_role("button", name="Toggle sidebar")).to_have_attribute("aria-expanded", "false")
     page.get_by_role("button", name="Toggle sidebar").click()
@@ -533,7 +602,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
     assert not console, console
     assert not bad_http, bad_http
     assert not remote, remote
-    print("Edge confirmed the launcher session, all static assets, integrations, cloud cascade and privacy lock, cited research, emergency stop, and the desktop workbench. No unexpected JS, console, or HTTP errors and no external browser requests.")
+    print("Edge confirmed the launcher, integrations, cloud fallback, private history unlock, cited research, emergency stop, and live workbench. No unexpected browser errors or external browser requests.")
 
 def main():
     try:
@@ -551,10 +620,15 @@ def main():
 
     async def cloud_attempt(config, messages, temperature):
         cloud_calls.append(config["provider"])
+        unlocked = "stateless browser fixture" in messages[-1]["content"]
+        if unlocked:
+            assert len(messages) == 2
+            assert "notes" not in messages[0]["content"]
         if config["provider"] == "groq":
-            yield "Partial draft from the first provider. "
+            yield f"Partial draft from the first provider.\n\n{FENCE}python temporary.py\nprint('fallback fixture')\n"
+            await asyncio.sleep(1.1)
             raise CloudFailure("its rate limit or free quota was reached")
-        yield "The research summary cites the primary fixture [1]."
+        yield "This public prompt used the cloud." if unlocked else "The research summary cites the primary fixture [1]."
 
     def search_fixture(query, limit=5):
         return [{"title": "Primary fixture", "url": "https://example.com/release", "content": "Published release notes."}]
@@ -593,7 +667,7 @@ def main():
             if scope["type"] == "http":
                 scope["headers"] = [(key, value.replace(local_port, b":8000")) if key in (b"host", b"origin") else (key, value)
                                     for key, value in scope["headers"]]
-                if scope["method"] == "PATCH" and scope["path"] == "/api/settings":
+                if scope["method"] == "PATCH" and (scope["path"] == "/api/settings" or scope["path"].startswith("/api/connections/")):
                     await asyncio.sleep(.12)
                 if scope["method"] == "POST" and scope["path"].endswith("/documents"):
                     await asyncio.sleep(.2)

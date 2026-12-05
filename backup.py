@@ -110,6 +110,8 @@ def _settings_value(key: str, value: str, redactor: SecretRedactor) -> str:
     default = DEFAULT_SETTINGS.get(key)
     if key == "temperature":
         valid = type(decoded) in {int, float} and 0 <= decoded <= 2
+    elif key == "repeat_penalty":
+        valid = type(decoded) in {int, float} and 0.1 <= decoded <= 2
     elif key == "num_ctx":
         valid = type(decoded) is int and 2048 <= decoded <= 16384
     elif key == "mode":
