@@ -1,0 +1,284 @@
+"""Consent-gated text-only cloud inference with local Ollama fallback."""
+
+import asyncio
+from contextlib import aclosing
+import json
+import time
+
+import httpx
+
+from connection_providers import (
+    CLOUD_FIELDS, CLOUD_PRESETS, ConnectionError, cloud_headers, cloud_url, endpoint, validate_cloud_config,
+)
+from privacy import SafeStream, SecretRedactor
+from web_tools import _resolve_public
+
+
+_MODES = frozenset({"auto", "turbo"})
+_TEXT_ROLES = frozenset({"system", "user", "assistant"})
+_MAX_INPUT_BYTES = 64_000
+_MAX_STREAM_BYTES = 3 * 1024 * 1024
+_MAX_SSE_FRAME = 512 * 1024
+_MAX_TOKENS = 2048
+_PROVIDER_TIMEOUT = 75
+_LATENCIES = {}
+
+
+class CloudFailure(RuntimeError):
+    """A provider failure described without upstream messages or credentials."""
+
+
+def _public_input(messages, redactor):
+    if not isinstance(messages, (list, tuple)) or not 1 <= len(messages) <= 64:
+        return None
+    result = []
+    total = 0
+    for item in messages:
+        if not isinstance(item, dict) or set(item) != {"role", "content"}:
+            return None
+        role, content = item["role"], item["content"]
+        if not isinstance(role, str) or role not in _TEXT_ROLES or not isinstance(content, str) or "\0" in content:
+            return None
+        if redactor.contains(content):
+            return None
+        try:
+            total += len(content.encode("utf-8"))
+        except UnicodeError:
+            return None
+        if total > _MAX_INPUT_BYTES:
+            return None
+        result.append({"role": role, "content": content})
+    return result if any(item["role"] == "user" and item["content"].strip() for item in result) else None
+
+
+def _ordered_providers(providers, mode):
+    configured = []
+    for record in providers or ():
+        if not isinstance(record, dict) or record.get("enabled", True) is not True:
+            continue
+        try:
+            config = validate_cloud_config({key: record[key] for key in CLOUD_FIELDS & record.keys()})
+        except (ConnectionError, TypeError):
+            continue
+        config["id"] = str(record.get("id") or config["provider"])
+        configured.append(config)
+    if mode == "turbo":
+        return sorted(configured, key=lambda item: (_LATENCIES.get(item["id"], float("inf")), item["priority"]))
+    return sorted(configured, key=lambda item: item["priority"])
+
+
+def _record_latency(identifier, elapsed):
+    if len(_LATENCIES) >= 64 and identifier not in _LATENCIES:
+        del _LATENCIES[next(iter(_LATENCIES))]
+    previous = _LATENCIES.get(identifier, elapsed)
+    _LATENCIES[identifier] = 0.7 * previous + 0.3 * elapsed
+
+
+def _status_failure(status):
+    if status == 429:
+        return CloudFailure("its rate limit or free quota was reached")
+    if status == 402:
+        return CloudFailure("the provider requested billing or credits")
+    if status in {401, 403}:
+        return CloudFailure("the API key or free-tier access was rejected")
+    if 300 <= status < 400:
+        return CloudFailure("the endpoint redirected")
+    if status >= 500:
+        return CloudFailure(f"the provider returned HTTP {status}")
+    return CloudFailure(f"the request was rejected with HTTP {status}")
+
+
+def _output_piece(item, native):
+    if not isinstance(item, dict):
+        raise CloudFailure("the provider returned an invalid response")
+    if item.get("error") or item.get("success") is False:
+        raise CloudFailure("the provider reported an inference error")
+    if native:
+        data = item.get("result", item)
+        if not isinstance(data, dict):
+            raise CloudFailure("the provider returned an invalid response")
+        text = data.get("response", "")
+        finished = data.get("done") is True or bool(data.get("finish_reason"))
+    else:
+        choices = item.get("choices") or []
+        if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
+            raise CloudFailure("the provider returned an invalid response")
+        choice = choices[0] if choices else {}
+        message = choice.get("delta", choice.get("message", {}))
+        if not isinstance(message, dict):
+            raise CloudFailure("the provider returned an invalid response")
+        text = message.get("content") or ""
+        finished = bool(choice.get("finish_reason"))
+    if not isinstance(text, str):
+        raise CloudFailure("the provider returned a non-text response")
+    return text, finished
+
+
+async def _sse_frames(response):
+    buffer = b""
+    fields = []
+    event_size = total = 0
+    async for chunk in response.aiter_raw():
+        total += len(chunk)
+        if total > _MAX_STREAM_BYTES:
+            raise CloudFailure("the cloud response exceeded the local size limit")
+        rows = (buffer + chunk).split(b"\n")
+        buffer = rows.pop()
+        if len(buffer) > _MAX_SSE_FRAME:
+            raise CloudFailure("the cloud response contained an oversized frame")
+        for row in rows:
+            row = row.removesuffix(b"\r")
+            if not row:
+                if fields:
+                    yield b"\n".join(fields)
+                fields, event_size = [], 0
+            elif row.startswith(b"data:"):
+                field = row[5:].removeprefix(b" ")
+                event_size += len(field) + 1
+                if event_size > _MAX_SSE_FRAME:
+                    raise CloudFailure("the cloud response contained an oversized frame")
+                fields.append(field)
+    if buffer.startswith(b"data:"):
+        fields.append(buffer[5:].removeprefix(b" "))
+    if fields:
+        yield b"\n".join(fields)
+
+
+def _parse_response(data):
+    try:
+        return json.loads(data)
+    except (UnicodeError, ValueError, RecursionError):
+        raise CloudFailure("the provider returned malformed JSON") from None
+
+
+async def _response_tokens(response, native):
+    content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        raise CloudFailure("the provider returned an unsupported compressed response")
+    if content_type == "application/json":
+        data = bytearray()
+        async for chunk in response.aiter_raw():
+            if len(data) + len(chunk) > _MAX_STREAM_BYTES:
+                raise CloudFailure("the cloud response exceeded the local size limit")
+            data.extend(chunk)
+        text, _ = _output_piece(_parse_response(data), native)
+        if not text.strip():
+            raise CloudFailure("the provider returned no text")
+        yield text
+        return
+    if content_type != "text/event-stream":
+        raise CloudFailure("the cloud endpoint did not return a text stream")
+    had_text = finished = False
+    async for frame in _sse_frames(response):
+        if frame.strip() == b"[DONE]":
+            finished = True
+            break
+        text, marker = _output_piece(_parse_response(frame), native)
+        finished |= marker
+        if text:
+            had_text |= bool(text.strip())
+            yield text
+    if not finished:
+        raise CloudFailure("its response stream ended early")
+    if not had_text:
+        raise CloudFailure("the provider returned no text")
+
+
+async def _stream_provider(config, messages, temperature):
+    provider = config["provider"]
+    native = provider == "cloudflare"
+    payload = {"messages": messages, "stream": True}
+    if provider != "gemini":
+        payload["temperature"] = temperature
+    if not native:
+        payload["model"] = config["model"]
+    limit_parameter = "max_completion_tokens" if provider == "groq" else "max_tokens"
+    payload[limit_parameter] = _MAX_TOKENS
+    try:
+        url, host, port = endpoint(cloud_url(config))
+        addresses = await asyncio.to_thread(_resolve_public, host, port)
+    except (ValueError, OSError):
+        raise CloudFailure("its public HTTPS endpoint could not be resolved") from None
+    host_header = f"[{host}]" if ":" in host else host
+    if port != 443:
+        host_header += f":{port}"
+    headers = {**cloud_headers(config), "Host": host_header, "Accept-Encoding": "identity", "User-Agent": "SuperAI/1.0"}
+    for address in addresses[:3]:
+        target = url.copy_with(host=str(address))
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(24, connect=4), trust_env=False,
+                                         follow_redirects=False, http2=False) as client:
+                async with client.stream("POST", target, headers=headers, json=payload,
+                                         extensions={"sni_hostname": host}) as response:
+                    if not response.is_success:
+                        raise _status_failure(response.status_code)
+                    async for token in _response_tokens(response, native):
+                        yield token
+                    return
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            continue
+        except httpx.TimeoutException:
+            raise CloudFailure("the provider timed out") from None
+        except httpx.HTTPError:
+            raise CloudFailure("its response stream was interrupted") from None
+    raise CloudFailure("its HTTPS service could not be reached securely")
+
+
+async def stream_cascade(messages, providers, local_stream, *, mode, private, allow_cloud, temperature=0.6,
+                         local_model="", secret_values=(), cloud_attempt=None):
+    """Yield route/token/reset/warning/done events. The caller owns privacy assessment and local prompting."""
+    candidates = []
+    if private is False and allow_cloud is True and isinstance(mode, str) and mode in _MODES:
+        candidates = _ordered_providers(providers, mode)
+    hidden = {secret for secret in secret_values if isinstance(secret, str) and secret}
+    hidden.update(item["api_key"] for item in candidates)
+    redactor = SecretRedactor(hidden)
+    public = _public_input(messages, redactor) if candidates else None
+    attempt = cloud_attempt or _stream_provider
+    for candidate in candidates if public is not None else []:
+        provider = candidate["provider"]
+        route = {"provider": provider, "label": CLOUD_PRESETS[provider]["label"], "model": candidate["model"]}
+        yield "route", route
+        redact = SafeStream(redactor)
+        exposed = False
+        first_token = None
+        try:
+            started = time.monotonic()
+            async with asyncio.timeout(_PROVIDER_TIMEOUT):
+                async with aclosing(attempt(candidate, public, float(max(0.0, min(1.0, temperature))))) as stream:
+                    async for chunk in stream:
+                        text = redact.push(chunk)
+                        if text:
+                            if first_token is None:
+                                first_token = time.monotonic() - started
+                            exposed = True
+                            yield "token", {"content": text}
+            remainder = redact.finish()
+            if len(remainder) >= 8 and any(secret.startswith(remainder) for secret in redactor.values):
+                remainder = "[redacted]"
+            if remainder:
+                exposed = True
+                yield "token", {"content": remainder}
+            if not exposed:
+                raise CloudFailure("the provider returned no text")
+        except (CloudFailure, httpx.HTTPError, OSError) as exc:
+            if exposed:
+                yield "reset", {"provider": provider}
+            if isinstance(exc, CloudFailure):
+                reason = str(exc)
+            elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                reason = "the provider timed out"
+            else:
+                reason = "its response stream was interrupted"
+            yield "warning", {"message": f"{route['label']} could not finish because {redactor.text(reason)}. Trying the next route."}
+            continue
+        if first_token is not None:
+            _record_latency(candidate["id"], first_token)
+        yield "done", route
+        return
+    local = {"provider": "ollama", "label": "Local Ollama", "model": local_model}
+    yield "route", local
+    async with aclosing(local_stream()) as stream:
+        async for token in stream:
+            yield "token", {"content": token}
+    yield "done", local

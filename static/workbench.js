@@ -1,0 +1,352 @@
+import { clearArtifactPreview, previewArtifact } from './artifacts.js';
+
+const browserKinds = new Set(['html', 'css', 'js', 'svg', 'mmd']);
+const languageLabels = { html: 'HTML', css: 'CSS', js: 'JavaScript', svg: 'SVG', mmd: 'Mermaid', py: 'Python', bat: 'Batch' };
+const extensionAliases = { htm: 'html', mermaid: 'mmd', cmd: 'bat', mjs: 'js', cjs: 'js' };
+
+function fileRoute(path) {
+  return `/workspace/file?path=${encodeURIComponent(path)}`;
+}
+
+function effectiveExtension(path) {
+  const suffix = path.split('.').at(-1).toLowerCase();
+  return extensionAliases[suffix] || suffix;
+}
+
+function outputFor(result) {
+  return [result?.exit_code != null ? `Exit code ${result.exit_code}` : '', result?.stdout, result?.stderr, result?.message, result?.error].filter(Boolean).join('\n');
+}
+
+export function createWorkbench(deps) {
+  const { api, fetchApi, button, byId, element, field, formWithAction, getArtifacts, getMode, icon, notice, openDialog, report, formatSize } = deps;
+  let open = false;
+  let selected = '';
+  let tab = 'preview';
+  let renderSerial = 0;
+  let files = [];
+  let filesLoaded = false;
+  let pendingFiles;
+  let fileError = '';
+  let busy = false;
+  let terminal = '';
+  let currentFile = null;
+  const drafts = new Map();
+
+  function currentArtifact() {
+    const artifacts = getArtifacts();
+    const item = currentFile?.key === selected ? currentFile : artifacts.find(({ key }) => key === selected) || artifacts.at(-1);
+    if (!item) return null;
+    const revised = drafts.get(item.key);
+    return { ...item, code: revised ?? item.code, dirty: revised != null && revised !== item.code };
+  }
+
+  function selectTab(next, execute = false, approvedPreview) {
+    tab = next;
+    render(execute, approvedPreview);
+  }
+
+  function setOpen(value) {
+    open = value;
+    byId('workspace').hidden = !open;
+    byId('workspace-toggle').setAttribute('aria-expanded', String(open));
+    if (open) render();
+    else {
+      ++renderSerial;
+      clearArtifactPreview(byId('artifact-view'));
+    }
+  }
+
+  function openArtifact(key) {
+    selected = key;
+    const artifact = currentArtifact();
+    tab = artifact && browserKinds.has(artifact.extension) ? 'preview' : 'source';
+    setOpen(true);
+  }
+
+  function reset() {
+    selected = '';
+    tab = 'preview';
+    currentFile = null;
+    terminal = '';
+    drafts.clear();
+    setOpen(false);
+  }
+
+  function renderEditor(target, artifact) {
+    const editor = element('textarea', { className: 'code-editor', value: artifact.code, wrap: 'off', spellcheck: false });
+    editor.setAttribute('aria-label', `Edit ${artifact.name}`);
+    editor.setAttribute('autocomplete', 'off');
+    editor.setAttribute('autocapitalize', 'off');
+    editor.addEventListener('input', () => drafts.set(artifact.key, editor.value));
+    target.replaceChildren(editor);
+  }
+
+  async function readFile(file) {
+    const payload = await api(fileRoute(file.path));
+    const extension = effectiveExtension(file.path);
+    return { key: `workspace:${file.path}`, path: file.path, name: file.path.split(/[\\/]/).at(-1), label: languageLabels[extension] || 'Text file', extension, code: payload.content, runnable: file.runnable };
+  }
+
+  async function openFile(file) {
+    if (!file.text) return;
+    currentFile = await readFile(file);
+    selected = currentFile.key;
+    selectTab('source');
+  }
+
+  async function withLinkedAssets(artifact) {
+    if (!artifact.path || artifact.extension !== 'html') return artifact;
+    const folder = artifact.path.replaceAll('\\', '/').split('/').slice(0, -1).map(encodeURIComponent).join('/');
+    const base = new URL(`https://workspace.invalid/${folder ? `${folder}/` : ''}`);
+    const markup = new DOMParser().parseFromString(artifact.code, 'text/html');
+    const assets = await Promise.all([...markup.querySelectorAll('link[rel="stylesheet"][href], script[src]')].slice(0, 16).map(async (node) => {
+      try {
+        const link = node.getAttribute(node.tagName === 'LINK' ? 'href' : 'src');
+        if (!link || /^(?:[a-z][a-z0-9+.-]*:|\/|\\)/i.test(link)) return null;
+        const resolved = new URL(link, base);
+        if (resolved.origin !== base.origin) return null;
+        const path = decodeURIComponent(resolved.pathname.slice(1));
+        const extension = effectiveExtension(path);
+        const kind = node.tagName === 'LINK' ? 'css' : 'js';
+        if (extension !== kind) return null;
+        const { content } = await api(fileRoute(path));
+        node.remove();
+        return { kind, content };
+      } catch {
+        return null;
+      }
+    }));
+    if (assets.some(Boolean)) return {
+      ...artifact, code: `<!doctype html>${markup.documentElement.outerHTML}`,
+      css: assets.filter((asset) => asset?.kind === 'css').map(({ content }) => content).join('\n'),
+      js: assets.filter((asset) => asset?.kind === 'js').map(({ content }) => content).join('\n')
+    };
+    return artifact;
+  }
+
+  function render(execute = false, approvedPreview) {
+    if (!open) return;
+    const serial = ++renderSerial;
+    const artifact = currentArtifact();
+    const artifactTab = tab === 'source' || tab === 'preview';
+    const displayable = artifact && artifactTab;
+    const total = getArtifacts().length;
+    byId('artifact-count').textContent = total ? `${total} ${total === 1 ? 'artifact' : 'artifacts'}` : '';
+    byId('artifact-toolbar').hidden = !displayable;
+    byId('workspace-empty').hidden = !artifactTab || Boolean(artifact);
+    byId('workbench-terminal').hidden = tab !== 'terminal';
+    byId('workbench-files').hidden = tab !== 'files';
+    const target = byId('artifact-view');
+    target.hidden = !displayable;
+    clearArtifactPreview(target);
+    for (const toggle of document.querySelectorAll('[data-workbench-tab]')) toggle.setAttribute('aria-pressed', String(toggle.dataset.workbenchTab === tab));
+    if (tab === 'files') {
+      paintFiles();
+      if (!filesLoaded && !fileError) refreshFiles();
+    }
+    if (tab === 'terminal') byId('run-output').textContent = terminal || 'Workspace command output appears here.';
+    if (!displayable) return;
+    selected = artifact.key;
+    const select = byId('artifact-select');
+    const choices = currentFile ? [...getArtifacts(), currentFile] : getArtifacts();
+    select.replaceChildren(...choices.map(({ name, label, key }) => new Option(`${name} · ${label}`, key)));
+    select.value = artifact.key;
+    byId('artifact-run').disabled = busy || !browserKinds.has(artifact.extension) && !artifact.runnable && !['py', 'bat'].includes(artifact.extension);
+    if (tab === 'source') {
+      renderEditor(target, artifact);
+    } else if (browserKinds.has(artifact.extension) || ['py', 'bat'].includes(artifact.extension)) {
+      Promise.resolve(approvedPreview || withLinkedAssets(artifact)).then((prepared) => {
+        if (serial === renderSerial) previewArtifact(target, prepared, execute);
+      }).catch(report);
+    } else {
+      target.replaceChildren(element('p', { className: 'artifact-message', textContent: 'Open this file in the Code Editor.' }));
+    }
+  }
+
+  function paintFiles() {
+    const total = files.length;
+    byId('workspace-file-count').textContent = fileError || (!filesLoaded ? 'Loading workspace files…' : `${total} ${total === 1 ? 'file' : 'files'}`);
+    byId('workspace-refresh').disabled = Boolean(pendingFiles);
+    const list = byId('workspace-files-list');
+    list.replaceChildren();
+    for (const file of files) {
+      const heading = element('span', { textContent: file.path, className: 'workspace-file-path', title: file.path });
+      const size = element('small', { textContent: formatSize(file.size) });
+      const children = [icon('file'), element('span', { className: 'entry-content' }, heading, size)];
+      if (file.text) {
+        const openButton = button(`Open ${file.path}`, 'workspace-file-link');
+        openButton.setAttribute('aria-label', `Open ${file.path}`);
+        openButton.replaceChildren(...children);
+        openButton.addEventListener('click', () => openFile(file).catch(report));
+        list.append(element('li', {}, openButton));
+      } else list.append(element('li', {}, ...children));
+    }
+    if (!files.length && filesLoaded) list.append(element('li', { textContent: 'Workspace files appear here when you create or save them.' }));
+  }
+
+  function refreshFiles() {
+    if (pendingFiles) return pendingFiles;
+    fileError = '';
+    pendingFiles = api('/workspace/files').then((result) => {
+      files = Array.isArray(result) ? result : result.files || [];
+      filesLoaded = true;
+    }).catch((error) => { fileError = error.message; }).finally(() => {
+      pendingFiles = null;
+      if (open && tab === 'files') paintFiles();
+    });
+    if (open && tab === 'files') paintFiles();
+    return pendingFiles;
+  }
+
+  function pushOutput(label, text = '') {
+    terminal = `${terminal ? `${terminal}\n\n` : ''}${label}${text ? `\n${text.trimEnd()}` : ''}`.slice(-80000);
+    if (open && tab === 'terminal') {
+      const output = byId('run-output');
+      output.textContent = terminal;
+      output.scrollTop = output.scrollHeight;
+    }
+  }
+
+  function noteTool(event) {
+    const action = String(event.action || '');
+    const output = event.result;
+    if (/^(?:run|execute)(?:_|$)/i.test(action) || typeof output?.stdout === 'string' || typeof output?.stderr === 'string') {
+      pushOutput(event.path || action || 'Workspace command', typeof output === 'string' ? output : outputFor(output));
+    }
+    if (/^(?:write|delete|edit)(?:_|$)/i.test(action) && event.path && !output?.error) {
+      filesLoaded = false;
+      fileError = '';
+      if (!open) tab = 'files';
+      if (!open || tab === 'files') setOpen(true);
+    }
+  }
+
+  async function executeArtifact(artifact, approve) {
+    if (busy) return;
+    busy = true;
+    selectTab('terminal');
+    pushOutput(`Running ${artifact.path || artifact.name}`);
+    try {
+      const existing = artifact.path && !artifact.dirty;
+      const body = existing ? { path: artifact.path, approve, expected_content: artifact.code } : {
+        code: artifact.code, language: artifact.extension === 'py' ? 'python' : 'batch', approve,
+        ...(artifact.path ? { path: artifact.path } : {})
+      };
+      const result = await api(existing ? '/workspace/execute' : '/workspace/run', { method: 'POST', body });
+      pushOutput(result.path || artifact.name, outputFor(result.result || result) || 'Finished.');
+      if (currentFile?.key === artifact.key && artifact.dirty) currentFile = { ...currentFile, code: artifact.code };
+      filesLoaded = false;
+    } catch (error) {
+      pushOutput('Run failed', error.message);
+    } finally {
+      busy = false;
+      if (open && (tab === 'source' || tab === 'preview')) byId('artifact-run').disabled = false;
+    }
+  }
+
+  async function runArtifact() {
+    const artifact = currentArtifact();
+    if (!artifact || busy) return;
+    const sandbox = artifact.runnable || ['py', 'bat'].includes(artifact.extension);
+    if (!sandbox && !browserKinds.has(artifact.extension)) return;
+    const execute = (approved, prepared) => sandbox ? executeArtifact(artifact, approved) : selectTab('preview', true, prepared);
+    const browserScript = ['html', 'js'].includes(artifact.extension);
+    if (getMode() === 'autonomous' || !sandbox && !browserScript) return execute(false);
+    const prepared = browserScript ? await withLinkedAssets(artifact) : artifact;
+    const run = button(sandbox ? 'Run in sandbox' : 'Run interactive preview', 'button primary');
+    run.addEventListener('click', () => {
+      byId('dialog').close();
+      execute(true, prepared);
+    });
+    const location = sandbox ? 'the workspace sandbox' : 'the isolated preview';
+    const action = sandbox && artifact.path && artifact.dirty ? 'Save and run' : 'Run';
+    openDialog(sandbox ? 'Approve script execution' : 'Approve browser code', [
+      element('p', { textContent: `${action} ${artifact.name} in ${location}?` }),
+      element('pre', { className: 'source-code', textContent: [prepared.code, prepared.js].filter(Boolean).join('\n\n') }), run
+    ]);
+  }
+
+  async function saveFile(artifact, path) {
+    const result = await api(fileRoute(path), { method: 'PUT', body: { content: artifact.code } });
+    const saved = result?.path || path;
+    const extension = effectiveExtension(saved);
+    currentFile = { ...artifact, key: `workspace:${saved}`, path: saved, name: saved.split(/[\\/]/).at(-1), extension, label: languageLabels[extension] || 'Text file', runnable: ['py', 'bat'].includes(extension), dirty: false };
+    drafts.delete(artifact.key);
+    selected = currentFile.key;
+    filesLoaded = false;
+    notice(`Saved ${saved}.`);
+    selectTab('source');
+  }
+
+  function saveArtifact() {
+    const artifact = currentArtifact();
+    if (!artifact) return;
+    if (artifact.path) {
+      saveFile(artifact, artifact.path).catch(report);
+      return;
+    }
+    const initial = `artifacts/${crypto.randomUUID().slice(0, 8)}-${artifact.name}`;
+    const path = element('input', { type: 'text', value: initial, required: true, maxLength: 220, spellcheck: false });
+    const form = formWithAction([field('Workspace path', path)], 'Save file', async () => {
+      await saveFile(artifact, path.value.trim());
+      byId('dialog').close();
+    });
+    openDialog('Save artifact to workspace', [form]);
+  }
+
+  function startDownload(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const link = element('a', { href: url, download: name });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  async function exportZip() {
+    const control = byId('workspace-export');
+    control.disabled = true;
+    try {
+      const response = await fetchApi('/workspace/export', { method: 'POST', body: {} });
+      startDownload(await response.blob(), 'superai-workspace.zip');
+      notice('Workspace exported.');
+    } catch (error) {
+      report(error);
+    } finally {
+      control.disabled = false;
+    }
+  }
+
+  function bind() {
+    byId('workspace-toggle').addEventListener('click', () => setOpen(!open));
+    byId('workspace-close').addEventListener('click', () => setOpen(false));
+    byId('workspace-expand').addEventListener('click', (event) => {
+      const expanded = byId('workspace').classList.toggle('wide');
+      const label = expanded ? 'Shrink workbench' : 'Expand workbench';
+      event.currentTarget.setAttribute('aria-pressed', String(expanded));
+      event.currentTarget.setAttribute('aria-label', label);
+      event.currentTarget.title = label;
+    });
+    byId('artifact-select').addEventListener('change', (event) => {
+      selected = event.target.value;
+      render();
+    });
+    for (const toggle of document.querySelectorAll('[data-workbench-tab]')) toggle.addEventListener('click', () => selectTab(toggle.dataset.workbenchTab));
+    byId('artifact-copy').addEventListener('click', () => {
+      const artifact = currentArtifact();
+      if (artifact) navigator.clipboard.writeText(artifact.code).then(() => notice('Artifact copied.')).catch(report);
+    });
+    byId('artifact-download').addEventListener('click', () => {
+      const artifact = currentArtifact();
+      if (artifact) startDownload(new Blob([artifact.code], { type: 'text/plain;charset=utf-8' }), artifact.name);
+    });
+    byId('artifact-save').addEventListener('click', saveArtifact);
+    byId('artifact-run').addEventListener('click', () => runArtifact().catch(report));
+    byId('workspace-refresh').addEventListener('click', refreshFiles);
+    byId('workspace-export').addEventListener('click', exportZip);
+  }
+
+  return {
+    bind, reset, openArtifact, noteTool,
+    isRunning: () => busy,
+    noteStop: (count) => pushOutput(`Stopped ${count} workspace ${count === 1 ? 'process' : 'processes'}.`)
+  };
+}

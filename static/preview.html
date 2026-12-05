@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>SuperAI artifact preview</title>
+  <style>body { margin: 12px; font: 14px/1.5 system-ui, sans-serif; } svg { max-width: 100%; height: auto; } pre { white-space: pre-wrap; }</style>
+</head>
+<body>
+  <main id="preview"></main>
+  <script>
+    function loadLibrary(path, name) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = path;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error(`The local ${name} library could not be loaded.`));
+        document.head.append(script);
+      });
+    }
+
+    const parentOrigin = new URL(window.location.href).origin;
+
+    window.addEventListener('message', async function loadArtifact(event) {
+      if (event.source !== window.parent || event.origin !== parentOrigin) return;
+      const { type, id, kind, content, execute } = event.data || {};
+      if (type !== 'superai-preview-render' || typeof id !== 'string' || !['html', 'svg', 'mermaid'].includes(kind) || typeof content !== 'string') return;
+      window.removeEventListener('message', loadArtifact);
+      const notify = (status, message) => window.parent.postMessage({ type: 'superai-preview-result', id, status, message }, parentOrigin);
+      const preview = document.querySelector('#preview');
+      try {
+        if (kind === 'html' || kind === 'svg') {
+          let markup = content;
+          if (kind === 'svg' || execute !== true) {
+            await loadLibrary('/static/vendor/purify.min.js', 'DOMPurify');
+            const rules = kind === 'svg' ? {
+              USE_PROFILES: { svg: true, svgFilters: true },
+              FORBID_TAGS: ['script', 'foreignObject', 'animate', 'set', 'a', 'use', 'image']
+            } : {
+              WHOLE_DOCUMENT: true,
+              ADD_TAGS: ['style'],
+              FORBID_TAGS: ['base', 'meta', 'form', 'link', 'iframe', 'object', 'embed', 'script']
+            };
+            markup = window.DOMPurify.sanitize(content, rules);
+            const scaffold = kind === 'svg' ? '<style>body { margin: 12px; } svg { max-width: 100%; height: auto; }</style>' : '';
+            markup = `<!doctype html>${scaffold}${markup}`;
+          }
+          document.open();
+          document.write(markup);
+          document.close();
+          if (document.readyState === 'complete') notify('ready');
+          else window.addEventListener('load', () => notify('ready'), { once: true });
+          return;
+        }
+        await loadLibrary('/static/vendor/mermaid.min.js', 'Mermaid');
+        window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true, maxTextSize: 30000 });
+        const { svg } = await window.mermaid.render('superai-diagram', content);
+        preview.innerHTML = svg;
+        notify('ready');
+      } catch (error) {
+        notify('error', error.message || 'The artifact could not be rendered.');
+      }
+    });
+
+    if (window.parent !== window) window.parent.postMessage({ type: 'superai-preview-bootstrap' }, parentOrigin);
+  </script>
+</body>
+</html>

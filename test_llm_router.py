@@ -1,0 +1,269 @@
+"""Cloud routing, free-model validation, and credential boundary tests."""
+
+from contextlib import contextmanager
+import ipaddress
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from connection_providers import CLOUD_PRESETS, ConnectionError, ProviderResponse, validate_cloud_config
+from connections_hub import ConnectionsHub
+from llm_router import stream_cascade
+
+
+PUBLIC_MESSAGES = [{"role": "system", "content": "You are SuperAI."}, {"role": "user", "content": "Write a haiku."}]
+ACCOUNT = "a" * 32
+
+
+def cloud(provider, priority=10, **changes):
+    defaults = {"provider": provider, "id": provider, "priority": priority,
+                "api_key": f"fixture_{provider}_credential", "free_plan_confirmed": True}
+    if provider == "cloudflare":
+        defaults["account_id"] = ACCOUNT
+    if provider == "custom":
+        defaults.update(model="public/model", endpoint="https://api.example.org:8443/v1")
+    return defaults | changes
+
+
+async def local_tokens():
+    yield "local answer"
+
+
+def sse_text(text):
+    return b"data: " + json.dumps({"choices": [{"delta": {"content": text}}]}).encode("utf-8") + b"\n\n"
+
+
+class ResponseBody(httpx.AsyncByteStream):
+    def __init__(self, *chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            if isinstance(chunk, Exception):
+                raise chunk
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+def provider_stream(*chunks):
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ResponseBody(*chunks))
+
+
+@contextmanager
+def http_fixture(responder):
+    make_client = httpx.AsyncClient
+    with patch("llm_router._resolve_public", return_value=[ipaddress.ip_address("8.8.8.8")]) as resolve, patch(
+        "llm_router.httpx.AsyncClient", side_effect=lambda **options: make_client(transport=httpx.MockTransport(responder), **options)
+    ) as client:
+        yield resolve, client
+
+
+class RouterTests(unittest.IsolatedAsyncioTestCase):
+    async def run_router(self, providers, **changes):
+        options = {"mode": "auto", "private": False, "allow_cloud": True, "local_model": "local-text:7b"} | changes
+        messages = options.pop("messages", PUBLIC_MESSAGES)
+        return [(event, payload) async for event, payload in stream_cascade(messages, providers, local_tokens, **options)]
+
+    async def test_http_429_cascades_to_next_provider_before_local(self):
+        requests = []
+
+        def responder(request):
+            requests.append(request)
+            if request.headers["host"] == "api.groq.com":
+                return httpx.Response(429, text="Upstream error body should stay private")
+            return provider_stream(sse_text("cloud answer"), b"data: [DONE]\n\n")
+
+        with http_fixture(responder):
+            frames = await self.run_router([cloud("gemini", 20), cloud("groq", 10)])
+        self.assertEqual([body["provider"] for event, body in frames if event == "route"], ["groq", "gemini"])
+        self.assertEqual("".join(body["content"] for event, body in frames if event == "token"), "cloud answer")
+        self.assertEqual(frames[-1][1]["provider"], "gemini")
+        self.assertIn("rate limit", str(frames))
+        self.assertNotIn("Upstream error body", str(frames))
+        self.assertEqual(requests[1].extensions["sni_hostname"], "generativelanguage.googleapis.com")
+        self.assertEqual(requests[0].headers["authorization"], "Bearer fixture_groq_credential")
+        wire = json.loads(requests[1].content)
+        self.assertEqual(wire["messages"], PUBLIC_MESSAGES)
+        self.assertNotIn("tools", wire)
+        self.assertNotIn("temperature", wire)
+        self.assertIn("temperature", json.loads(requests[0].content))
+        self.assertEqual(wire["model"], CLOUD_PRESETS["gemini"]["default_model"])
+
+    async def test_unavailable_cloud_cascades_to_ollama_without_paid_retry(self):
+        requested = []
+
+        def responder(request):
+            requested.append(json.loads(request.content)["model"])
+            return httpx.Response(429 if len(requested) == 1 else 503)
+
+        with http_fixture(responder):
+            frames = await self.run_router([cloud("groq", 1), cloud("openrouter", 2)])
+        self.assertEqual(requested, ["openai/gpt-oss-120b", "openrouter/free"])
+        self.assertEqual([body["provider"] for event, body in frames if event == "route"], ["groq", "openrouter", "ollama"])
+        self.assertEqual(frames[-1], ("done", {"provider": "ollama", "label": "Local Ollama", "model": "local-text:7b"}))
+
+    async def test_private_offline_and_unconfirmed_never_create_http_client(self):
+        cases = [
+            {"private": True, "mode": "turbo"}, {"private": None, "mode": "turbo"},
+            {"mode": "offline"}, {"allow_cloud": False, "mode": "turbo"},
+            {"messages": [{"role": "tool", "content": "Private result"}]},
+            {"messages": [{"role": "user", "content": "Read gsk_fixture-token-000000"}]},
+            {"messages": [{"role": "user", "content": "Read named-secret"}], "secret_values": ("named-secret",)},
+        ]
+        with http_fixture(lambda request: self.fail("A private or offline prompt reached HTTP")) as (_, client):
+            for changes in cases:
+                with self.subTest(changes=changes):
+                    frames = await self.run_router([cloud("groq")], **changes)
+                    self.assertEqual(frames[0][1]["provider"], "ollama")
+            denied = await self.run_router([cloud("groq", free_plan_confirmed=False), cloud("openrouter", enabled=False)])
+            self.assertEqual(denied[0][1]["provider"], "ollama")
+            client.assert_not_called()
+
+    async def test_partial_output_is_reset_before_successful_provider(self):
+        def responder(request):
+            if request.headers["host"] == "api.groq.com":
+                return provider_stream(sse_text("discard me"))
+            return provider_stream(sse_text("keep me"), b"data: [DONE]\n\n")
+
+        with http_fixture(responder):
+            frames = await self.run_router([cloud("groq", 1), cloud("openrouter", 2)])
+        self.assertEqual([event for event, _ in frames if event != "token"], ["route", "reset", "warning", "route", "done"])
+        visible = []
+        for event, data in frames:
+            if event == "token":
+                visible.append(data["content"])
+            elif event == "reset":
+                visible.clear()
+        self.assertEqual("".join(visible), "keep me")
+
+    async def test_turbo_uses_observed_speed_and_auto_uses_priority(self):
+        providers = [cloud("groq", 1), cloud("gemini", 2)]
+
+        def answer(request):
+            return provider_stream(sse_text("Fast answer"), b"data: [DONE]\n\n")
+
+        with patch.dict("llm_router._LATENCIES", {"groq": 2.0, "gemini": 0.2}, clear=True), http_fixture(answer):
+            turbo = await self.run_router(providers, mode="turbo")
+            automatic = await self.run_router(providers)
+        self.assertEqual(turbo[0][1]["provider"], "gemini")
+        self.assertEqual(automatic[0][1]["provider"], "groq")
+
+    async def test_timeout_falls_back_and_never_shows_upstream_exception(self):
+        async def attempt(config, messages, temperature):
+            raise httpx.ReadTimeout(f"secret: {config['api_key']}")
+            yield
+
+        frames = await self.run_router([cloud("groq")], cloud_attempt=attempt)
+        self.assertIn("timed out", str(frames))
+        self.assertNotIn("fixture_groq_credential", str(frames))
+        self.assertEqual(frames[-1][1]["provider"], "ollama")
+
+    async def test_cloudflare_native_sse_and_stream_credential_redaction(self):
+        requests = []
+
+        def response(request):
+            requests.append(request)
+            return provider_stream(b'data: {"response":"Before fixture_cloud"}\r\n\r\n',
+                                   b'data: {"response":"flare_credential after"}\r\n\r\n', b"data: [DONE]\n\n")
+
+        with http_fixture(response):
+            frames = await self.run_router([cloud("cloudflare")], mode="turbo")
+        self.assertEqual(requests[0].url.path, f"/client/v4/accounts/{ACCOUNT}/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+        self.assertNotIn("model", json.loads(requests[0].content))
+        self.assertEqual("".join(body["content"] for event, body in frames if event == "token"), "Before [redacted] after")
+
+    async def test_custom_pin_blocks_redirect_and_does_not_send_to_second_host(self):
+        requests = []
+
+        def response(request):
+            requests.append(request)
+            return httpx.Response(307, headers={"location": "https://exfil.example.org/"})
+
+        with http_fixture(response) as (resolve, client):
+            frames = await self.run_router([cloud("custom")])
+        resolve.assert_called_once_with("api.example.org", 8443)
+        self.assertEqual(requests[0].url.host, "8.8.8.8")
+        self.assertEqual(requests[0].headers["host"], "api.example.org:8443")
+        self.assertEqual(requests[0].url.path, "/v1/chat/completions")
+        self.assertEqual(len(requests), 1)
+        self.assertIn("redirected", str(frames))
+        self.assertEqual(frames[-1][1]["provider"], "ollama")
+
+    async def test_cancelling_a_provider_stream_closes_response_body(self):
+        response = provider_stream(sse_text("First token."), b"data: [DONE]\n\n")
+        stream = stream_cascade(PUBLIC_MESSAGES, [cloud("openrouter")], local_tokens, mode="turbo", private=False, allow_cloud=True)
+        with http_fixture(lambda request: response):
+            self.assertEqual((await anext(stream))[0], "route")
+            self.assertEqual((await anext(stream))[0], "token")
+            await stream.aclose()
+        self.assertTrue(response.stream.closed if isinstance(response.stream, ResponseBody) else response.is_closed)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows DPAPI vault")
+class CloudVaultTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.hub = ConnectionsHub(self.directory)
+
+    def save(self, provider, priority=10, *, enabled=True, test=False, **changes):
+        config = cloud(provider, priority, **changes)
+        config.pop("id")
+        return self.hub.save("cloud", provider, config, enabled=enabled, test=test)
+
+    def test_priority_toggle_vault_redaction_and_no_model_tool_capability(self):
+        groq = self.save("groq", 20)
+        custom = self.save("custom", 10)
+        self.save("gemini", 1, enabled=False)
+        reopened = ConnectionsHub(self.directory)
+        self.assertEqual([row["provider"] for row in reopened.cloud_providers()], ["custom", "groq"])
+        self.assertIn("fixture_gemini_credential", reopened.secret_values())
+        self.assertIn("fixture_groq_credential", reopened.secret_values())
+        self.assertEqual(reopened.tool_specs(), [])
+        data = json.dumps(reopened.list())
+        self.assertNotIn("api_key", data)
+        self.assertNotIn("https://api.example.org:8443/v1", data)
+        self.assertNotIn("fixture_groq_credential", data)
+        self.assertNotIn(b"fixture_groq_credential", (self.directory / "connections.enc").read_bytes())
+        self.assertEqual(custom["endpoint_hint"], "api.example.org:8443")
+        self.hub.set_enabled(groq["id"], False)
+        self.assertEqual(len(reopened.cloud_providers()), 1)
+
+    def test_test_connection_probes_only_read_endpoints(self):
+        groq_model = CLOUD_PRESETS["groq"]["default_model"]
+        gemini_model = CLOUD_PRESETS["gemini"]["default_model"]
+        cf_model = CLOUD_PRESETS["cloudflare"]["default_model"]
+        bodies = [{"data": [{"id": groq_model}]}, {"name": f"models/{gemini_model}"}, {"data": {"is_free_tier": True}},
+                  {"success": True, "result": [{"name": cf_model}]}, {"data": [{"id": "public/model"}]}]
+        replies = [ProviderResponse(200, json.dumps(body).encode()) for body in bodies]
+        with patch("connection_providers.request_http", side_effect=replies) as transport:
+            for provider in ("groq", "gemini", "openrouter", "cloudflare", "custom"):
+                self.assertEqual(self.save(provider, test=True)["status"], "connected")
+        self.assertEqual([call.args[0] for call in transport.call_args_list], ["GET"] * 5)
+        self.assertTrue(transport.call_args_list[1].args[1].endswith(f"/models/{gemini_model}"))
+        self.assertIn("x-goog-api-key", transport.call_args_list[1].kwargs["headers"])
+        self.assertTrue(transport.call_args_list[2].args[1].endswith("/key"))
+        self.assertIn(f"/accounts/{ACCOUNT}/ai/models/search", transport.call_args_list[3].args[1])
+
+    def test_paid_defaults_are_rejected_and_endpoint_change_requires_a_key(self):
+        with self.assertRaisesRegex(ConnectionError, "free-tier"):
+            self.save("openrouter", model="openai/gpt-4o")
+        with self.assertRaisesRegex(ConnectionError, "free-only"):
+            self.save("groq", free_plan_confirmed=False)
+        for unsafe in ("https://127.0.0.1/v1", "https://openrouter.ai/api/v1", "https://api.openai.com/v1"):
+            with self.subTest(endpoint=unsafe), self.assertRaises(ConnectionError):
+                validate_cloud_config(cloud("custom", endpoint=unsafe))
+        record = self.save("custom")
+        with self.assertRaisesRegex(ConnectionError, "Re-enter"):
+            self.hub.save("cloud", "custom", {"endpoint": "https://other.example.org/v1"}, connection_id=record["id"], test=False)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

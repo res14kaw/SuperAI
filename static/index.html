@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self' blob:">
+  <title>SuperAI</title>
+  <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="/static/vendor/marked.js"></script>
+  <script defer src="/static/vendor/purify.min.js"></script>
+  <script defer src="/static/vendor/highlight.min.js"></script>
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="icon-chat" viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M8 10h8m-8 4h5"/></symbol>
+    <symbol id="icon-models" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+    <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m15 3 6 6-3 1-3 4v4l-2 2-4-5-5-4 2-2h4l4-3 1-3Zm-6 12-6 6"/></symbol>
+    <symbol id="icon-memory" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4M3 7h2m-2 5h2m-2 5h2"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="8" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></symbol>
+    <symbol id="icon-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v5c0 5 3.2 8.4 8 10 4.8-1.6 8-5 8-10V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="icon-bolt" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z"/></symbol>
+    <symbol id="icon-sound" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3V9Zm13 0a4 4 0 0 1 0 6m2-9a8 8 0 0 1 0 12"/></symbol>
+    <symbol id="icon-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="icon-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="icon-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18"/></symbol>
+    <symbol id="icon-pen" viewBox="0 0 24 24"><path d="m14 6 4 4M4 20l5-1L20 8a2 2 0 0 0-4-4L5 15l-1 5Z"/></symbol>
+    <symbol id="icon-diagram" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4m-6 4v-4h12v4"/></symbol>
+    <symbol id="icon-arrow-right" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+    <symbol id="icon-arrow-up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+    <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="icon-paperclip" viewBox="0 0 24 24"><path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l9-9a5 5 0 0 1 7 7l-9 9"/></symbol>
+    <symbol id="icon-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+    <symbol id="icon-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 7-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 2 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(1 0)"/></symbol>
+    <symbol id="icon-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="icon-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></symbol>
+    <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="icon-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7V5Z"/></symbol>
+    <symbol id="icon-file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5V3Zm9 0v6h5M8 13h8m-8 4h6"/></symbol>
+    <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></symbol>
+    <symbol id="icon-external" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7-9 9m7 0v7H4V6h7"/></symbol>
+    <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="icon-connections" viewBox="0 0 24 24"><path d="m8 6 3 3m2-6 3 3M6 10l4 4a4 4 0 0 0 5.7 0L20 9l-6-6-5 5a4 4 0 0 0 0 5.7M10 14l-3 3a2 2 0 0 1-2.8 0L3 16m10 0-4 4"/></symbol>
+    <symbol id="icon-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></symbol>
+    <symbol id="icon-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4m8-4v4M3 10h18m-13 4h2m4 0h2m-8 3h2"/></symbol>
+    <symbol id="icon-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10m12-9c0 5-4 7-12 7"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 9a8 8 0 1 0 .1 6M20 3v6h-6"/></symbol>
+    <symbol id="icon-expand" viewBox="0 0 24 24"><path d="M14 4h6v6M4 14v6h6M20 4l-6 6M4 20l6-6"/></symbol>
+    <symbol id="icon-save" viewBox="0 0 24 24"><path d="M4 4h13l3 3v13H4Zm4 0v6h8V4M8 20v-6h8v6"/></symbol>
+    <symbol id="icon-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+    <symbol id="icon-cloud" viewBox="0 0 24 24"><path d="M7 18h11a4 4 0 1 0-.9-7.9 6 6 0 0 0-11.6 1.7A3.3 3.3 0 0 0 7 18Z"/></symbol>
+    <symbol id="icon-route" viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 6h10m-6 0v8a4 4 0 0 0 4 4h2"/></symbol>
+    <symbol id="icon-research" viewBox="0 0 24 24"><circle cx="10" cy="10" r="5.5"/><path d="m14 14 4 4M19 4v4m-2-2h4M4 17v4m-2-2h4"/></symbol>
+  </svg>
+
+  <main id="session-locked" class="locked-page" aria-labelledby="session-locked-title" hidden>
+    <section class="locked-card">
+      <img src="/static/logo.svg" alt="" width="52" height="52">
+      <h1 id="session-locked-title" tabindex="-1">Open SuperAI from your desktop</h1>
+      <p>Use the SuperAI desktop shortcut or double-click <code>start_superai.bat</code> to start an authenticated session.</p>
+    </section>
+  </main>
+  <div class="app" id="app">
+    <button class="sidebar-scrim" id="sidebar-scrim" type="button" aria-label="Close sidebar" tabindex="-1"></button>
+    <aside class="sidebar" id="chat-sidebar" aria-label="Chat history">
+      <a class="brand" href="/" aria-label="SuperAI home">
+        <img src="/static/logo.svg" alt="" width="32" height="32">
+        <span>Super<span>AI</span><small>Local workstation</small></span>
+      </a>
+      <button id="new-thread" class="new-thread" aria-label="New chat" aria-keyshortcuts="Control+N" title="New chat (Ctrl+N)"><svg class="icon"><use href="#icon-plus"></use></svg><span>New chat</span><kbd>Ctrl N</kbd></button>
+      <div class="search">
+        <svg class="icon" aria-hidden="true"><use href="#icon-search"></use></svg>
+        <input type="search" id="history-query" aria-label="Search chats" placeholder="Search chats">
+        <kbd>Ctrl K</kbd>
+      </div>
+      <div class="history">
+        <div class="history-scroll">
+          <div class="project-heading"><span class="sidebar-label">Projects</span><button id="new-project" class="icon-button" aria-label="New project folder" title="New project folder"><svg class="icon"><use href="#icon-plus"></use></svg></button></div>
+          <div id="projects" class="project-list"></div>
+          <div class="sidebar-label chats-label">Chats</div>
+          <ul id="threads" class="thread-list"></ul>
+        </div>
+      </div>
+      <nav aria-label="Workspace" class="sidebar-tools">
+        <button id="sidebar-agent-toggle" aria-label="Agent Mode" aria-pressed="false" title="Agent Mode"><svg class="icon"><use href="#icon-terminal"></use></svg><span>Agent Mode</span><span class="mini-switch" aria-hidden="true"></span></button>
+        <button data-dialog="pins" aria-label="Pinned prompts" title="Pinned prompts"><svg class="icon"><use href="#icon-pin"></use></svg><span>Pinned prompts</span></button>
+        <button data-dialog="memory" aria-label="Long-term memory" title="Long-term memory"><svg class="icon"><use href="#icon-memory"></use></svg><span>Long-term memory</span></button>
+        <button data-dialog="models" aria-label="Model manager" title="Model manager"><svg class="icon"><use href="#icon-models"></use></svg><span>Model manager</span></button>
+        <button data-dialog="settings" aria-label="Settings" title="Settings"><svg class="icon"><use href="#icon-settings"></use></svg><span>Settings</span></button>
+        <button class="connections-trigger" data-dialog="connections" aria-label="Connections &amp; Extensions" aria-keyshortcuts="Control+E" title="Connections &amp; Extensions (Ctrl+E)"><svg class="icon"><use href="#icon-connections"></use></svg><span>Connections &amp; Extensions</span></button>
+      </nav>
+      <div class="connection" aria-live="polite"><span id="connection-dot"></span><div><strong id="connection-label">Checking Ollama</strong><small id="connection-subtitle">127.0.0.1</small></div></div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-start">
+          <button class="icon-button sidebar-toggle" id="sidebar-toggle" aria-label="Toggle sidebar" aria-controls="chat-sidebar" title="Toggle sidebar"><svg class="icon"><use href="#icon-sidebar"></use></svg></button>
+          <div class="chat-heading">
+            <h1 id="thread-title">New chat</h1>
+            <button class="icon-button title-menu" id="thread-menu" aria-label="Chat options" title="Chat options" hidden><svg class="icon"><use href="#icon-more"></use></svg></button>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button class="mode-button" id="mode-toggle" aria-pressed="false" title="Safe Mode (Confirm Commands)"><svg class="icon"><use id="mode-icon" href="#icon-shield"></use></svg><span id="mode-text">Safe Mode</span><svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"></use></svg></button>
+          <button class="icon-button" id="voice-toggle" aria-label="Read responses aloud" aria-pressed="false" title="Read responses aloud"><svg class="icon"><use href="#icon-sound"></use></svg></button>
+          <button class="icon-button" id="workspace-toggle" aria-label="Toggle workbench" aria-expanded="false" aria-controls="workspace" title="Toggle workbench"><svg class="icon"><use href="#icon-panel"></use></svg></button>
+          <button class="kill-button" id="kill-switch" aria-label="Stop / kill switch" aria-keyshortcuts="Escape" title="Cancel all active work (Esc)"><svg class="icon" aria-hidden="true"><use href="#icon-stop"></use></svg><span>STOP</span><span class="kill-wide">/ KILL SWITCH</span><kbd>Esc</kbd></button>
+        </div>
+      </header>
+
+      <div class="columns">
+        <main class="conversation" id="conversation" aria-label="Conversation">
+          <div id="scroll-area" class="scroll-area">
+            <section id="welcome" class="welcome" aria-labelledby="welcome-title">
+              <div class="welcome-mark"><img src="/static/logo.svg" alt="" width="49" height="49"></div>
+              <h2 id="welcome-title">What are we making?</h2>
+              <p>Think, write, and build with your local AI.</p>
+              <div class="quick-start">
+                <button data-prompt="Help me write a Python script. Start by asking what I want to automate."><svg class="icon"><use href="#icon-code"></use></svg><span>Write code<small>Start with a Python script</small></span><svg class="icon arrow"><use href="#icon-arrow-right"></use></svg></button>
+                <button data-prompt="Help me turn a rough idea into a clear first draft. Ask me for the idea and its audience."><svg class="icon"><use href="#icon-pen"></use></svg><span>Draft something<small>Turn an idea into a first draft</small></span><svg class="icon arrow"><use href="#icon-arrow-right"></use></svg></button>
+                <button data-prompt="Help me map out a process as a Mermaid flowchart. Ask me what process to diagram."><svg class="icon"><use href="#icon-diagram"></use></svg><span>Make a diagram<small>Visualize a process</small></span><svg class="icon arrow"><use href="#icon-arrow-right"></use></svg></button>
+              </div>
+            </section>
+            <div class="messages" id="messages" aria-label="Messages" hidden></div>
+          </div>
+
+          <div class="composer-wrap">
+            <div class="composer-inner">
+              <div id="notices" class="notices" role="status" aria-live="polite" hidden></div>
+              <div id="reminders" class="reminders" aria-label="Due reminders" aria-live="polite" hidden></div>
+              <div id="approvals" class="approvals" hidden></div>
+              <form id="chat-form" class="composer">
+                <div id="attachments" class="attachments" hidden></div>
+                <div class="composer-context">
+                  <button type="button" id="routing-toggle" class="routing-button" aria-label="Inference routing, Auto" aria-haspopup="dialog" title="Auto-Smart Cascade"><svg class="icon" aria-hidden="true"><use id="routing-icon" href="#icon-route"></use></svg><span id="routing-label">Auto</span><svg class="icon chevron" aria-hidden="true"><use href="#icon-chevron"></use></svg></button>
+                  <button type="button" id="extension-badge" class="extension-badge" aria-label="Open active extensions" hidden><span aria-hidden="true"></span><span id="extension-badge-label"></span></button>
+                </div>
+                <textarea id="message" rows="2" maxlength="30000" placeholder="Message SuperAI…" aria-label="Message SuperAI" required></textarea>
+                <div class="composer-bar">
+                  <div class="composer-actions">
+                    <input id="document-input" type="file" multiple hidden>
+                    <button type="button" class="icon-button" id="upload" aria-label="Attach files" title="Attach files or drop them into the chat"><svg class="icon"><use href="#icon-paperclip"></use></svg></button>
+                    <button type="button" class="toggle-button" id="web-toggle" aria-label="Web" aria-pressed="false" title="Use the next message as a public web search query"><svg class="icon"><use href="#icon-globe"></use></svg><span>Web</span></button>
+                    <button type="button" class="toggle-button research-toggle" id="research-toggle" aria-label="Deep Research" aria-pressed="false" title="Search the public web and synthesize a cited report"><svg class="icon" aria-hidden="true"><use href="#icon-research"></use></svg><span>Deep Research</span></button>
+                    <button type="button" class="icon-button" id="urls-toggle" aria-label="Read web URLs" title="Read web URLs"><svg class="icon"><use href="#icon-link"></use></svg></button>
+                    <button type="button" class="toggle-button" id="agent-toggle" aria-label="Agent" aria-pressed="false" title="Let SuperAI work with files and scripts in the workspace"><svg class="icon"><use href="#icon-terminal"></use></svg><span>Agent</span></button>
+                  </div>
+                  <div class="composer-actions composer-end">
+                    <label class="model-select" title="Choose the local model for offline inference and fallback"><span class="sr-only">Chat model</span><select id="chat-model" aria-label="Chat model"><option>Loading models…</option></select><svg class="icon"><use href="#icon-chevron"></use></svg></label>
+                    <button type="button" class="icon-button" id="mic-toggle" aria-label="Record an offline voice message" aria-pressed="false" title="Record an offline voice message"><svg class="icon"><use href="#icon-mic"></use></svg></button>
+                    <button type="submit" class="send-button" id="send-button" aria-label="Send message" title="Send message"><svg class="icon"><use id="send-icon" href="#icon-arrow-up"></use></svg></button>
+                  </div>
+                </div>
+              </form>
+              <p class="composer-caption"><span id="composer-status">Enter to send · Shift + Enter for a new line</span><span><svg class="icon"><use href="#icon-shield"></use></svg> Local inference</span></p>
+            </div>
+          </div>
+          <div class="drop-overlay" id="drop-overlay" hidden><div><svg class="icon"><use href="#icon-file"></use></svg><strong>Drop files to add to this chat</strong></div></div>
+        </main>
+
+        <aside id="workspace" class="workspace" aria-label="Workbench" hidden>
+          <div class="workspace-heading"><div><h2>Workbench</h2><span id="artifact-count"></span></div><div class="workspace-header-actions"><button class="button" id="workspace-export">Export ZIP</button><button class="icon-button" id="workspace-expand" aria-label="Expand workbench" aria-pressed="false" title="Expand workbench"><svg class="icon"><use href="#icon-expand"></use></svg></button><button class="icon-button" id="workspace-close" aria-label="Close workbench" title="Close workbench"><svg class="icon"><use href="#icon-close"></use></svg></button></div></div>
+          <nav class="workbench-tabs" aria-label="Workbench views">
+            <button id="artifact-source-tab" data-workbench-tab="source" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-code"></use></svg><span>Code Editor</span></button>
+            <button id="artifact-preview-tab" data-workbench-tab="preview" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#icon-panel"></use></svg><span>Live App Preview</span></button>
+            <button id="artifact-terminal-tab" data-workbench-tab="terminal" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-terminal"></use></svg><span>Terminal Output</span></button>
+            <button id="artifact-files-tab" data-workbench-tab="files" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg><span>Workspace Files</span></button>
+          </nav>
+          <div class="artifact-toolbar" id="artifact-toolbar" hidden>
+            <label class="artifact-picker"><span class="sr-only">Artifact</span><select id="artifact-select" aria-label="Artifact"></select></label>
+            <div class="artifact-actions">
+              <button class="icon-button" id="artifact-copy" aria-label="Copy artifact" title="Copy source"><svg class="icon"><use href="#icon-copy"></use></svg></button>
+              <button class="icon-button" id="artifact-save" aria-label="Save to workspace" title="Save to workspace"><svg class="icon"><use href="#icon-save"></use></svg></button>
+              <button class="icon-button" id="artifact-download" aria-label="Download artifact" title="Download"><svg class="icon"><use href="#icon-download"></use></svg></button>
+              <button class="icon-button run-artifact" id="artifact-run" aria-label="Run artifact" title="Run"><svg class="icon"><use href="#icon-play"></use></svg></button>
+            </div>
+          </div>
+          <div class="workspace-empty" id="workspace-empty"><svg class="icon"><use href="#icon-panel"></use></svg><p>Artifacts from your chat appear here.</p></div>
+          <div class="artifact-view" id="artifact-view" hidden></div>
+          <section class="workbench-terminal" id="workbench-terminal" aria-label="Terminal output" hidden><pre class="run-output" id="run-output" role="status"></pre></section>
+          <section class="workbench-files" id="workbench-files" aria-label="Workspace files" hidden>
+            <div class="files-header"><span id="workspace-file-count" role="status"></span><button class="icon-button" id="workspace-refresh" aria-label="Refresh workspace files" title="Refresh workspace files"><svg class="icon"><use href="#icon-refresh"></use></svg></button></div>
+            <ul id="workspace-files-list" class="dialog-list"></ul>
+          </section>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-heading"><h2 id="dialog-title"></h2><button class="icon-button" id="dialog-close" aria-label="Close dialog" title="Close dialog"><svg class="icon"><use href="#icon-close"></use></svg></button></div>
+    <div id="dialog-body" class="dialog-body"></div>
+  </dialog>
+</body>
+</html>

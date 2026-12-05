@@ -1,0 +1,1362 @@
+import { findArtifacts } from './artifacts.js';
+import { createConnectionsHub } from './connections.js';
+import { requireSession } from './session.js';
+import { readAloud, startListening, stopSpeaking } from './voice.js';
+import { createWorkbench } from './workbench.js';
+
+const byId = (id) => document.getElementById(id);
+const state = {
+  status: {}, settings: { mode: 'safe', routing_mode: 'auto', num_ctx: 8192, temperature: .7 },
+  threads: [], projects: [], thread: null, documents: [], messages: [], artifacts: [], web: false, research: false, agent: false, urls: [],
+  generation: null, speaking: false, stopListening: null
+};
+const routeModes = {
+  auto: { label: 'Auto', title: 'Auto-Smart Cascade', icon: 'route', description: 'Uses enabled cloud providers for heavier work. It can fall back to Local Ollama.' },
+  turbo: { label: 'Turbo', title: 'Cloud Turbo', icon: 'bolt', description: 'Starts with the fastest observed enabled provider. Private inputs remain local.' },
+  offline: { label: 'Offline', title: '100% Offline Vault', icon: 'shield', description: 'Uses Local Ollama and disables web requests and network extensions for this turn.' }
+};
+let stopping = null;
+const expandedProjects = new Map();
+let latestSearch = 0;
+let latestThread = 0;
+let fieldSequence = 0;
+let noticeTimer;
+const renderOptions = { renderer: window.marked ? new window.marked.Renderer() : null };
+if (renderOptions.renderer) {
+  renderOptions.renderer.html = ({ text }) => element('span', { textContent: text }).innerHTML;
+}
+
+function element(tag, properties = {}, ...children) {
+  const node = document.createElement(tag);
+  Object.assign(node, properties);
+  node.append(...children);
+  return node;
+}
+
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.classList.add('icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(ns, 'use');
+  use.setAttribute('href', `#icon-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+function button(label, className = 'button', iconName) {
+  const node = element('button', { type: 'button', className, title: label });
+  if (iconName) {
+    node.setAttribute('aria-label', label);
+    node.append(icon(iconName));
+  } else {
+    node.textContent = label;
+  }
+  return node;
+}
+
+function errorText(value) {
+  if (Array.isArray(value)) return value.map((item) => item.msg || item.message).join(' ');
+  if (typeof value === 'object' && value !== null) return JSON.stringify(value);
+  return String(value || 'The request failed.');
+}
+
+async function fetchApi(path, options = {}) {
+  const { body, ...rest } = options;
+  const headers = new Headers(options.headers);
+  let encoded = body;
+  if (body && !(body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+    encoded = JSON.stringify(body);
+  }
+  const response = await fetch(`/api${path}`, { ...rest, headers, body: encoded, cache: 'no-store', credentials: 'same-origin' });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    requireSession(response, payload);
+    throw new Error(errorText(payload.detail || payload.message || `Request failed (${response.status}).`));
+  }
+  return response;
+}
+
+async function api(path, options) {
+  const response = await fetchApi(path, options);
+  return response.status === 204 ? null : response.json();
+}
+
+async function stream(path, body, onEvent, signal) {
+  const response = await fetchApi(path, { method: 'POST', body, signal });
+  if (!response.body) throw new Error('A streaming response was expected.');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffered = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffered += (done ? decoder.decode() : decoder.decode(value, { stream: true })).replaceAll('\r', '');
+      let boundary;
+      while ((boundary = buffered.indexOf('\n\n')) !== -1) {
+        const lines = buffered.slice(0, boundary).split('\n');
+        buffered = buffered.slice(boundary + 2);
+        const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim() || 'message';
+        const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
+        if (data) await onEvent(event, JSON.parse(data));
+      }
+      if (done) return;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function notice(message, error = false) {
+  const node = byId('notices');
+  clearTimeout(noticeTimer);
+  node.textContent = message;
+  node.hidden = !message;
+  node.classList.toggle('error', error);
+  if (message) noticeTimer = setTimeout(() => { node.hidden = true; }, error ? 9500 : 4200);
+}
+
+function report(error) {
+  if (!['AbortError', 'SessionRequired'].includes(error?.name)) notice(error.message || String(error), true);
+}
+
+let reminderRefresh;
+
+function refreshReminders() {
+  if (reminderRefresh) return reminderRefresh;
+  const list = byId('reminders');
+  reminderRefresh = api('/reminders/due').then((result) => {
+    const due = listFrom(result, 'reminders');
+    list.replaceChildren();
+    list.hidden = !due.length;
+    for (const reminder of due.slice(0, 5)) {
+      const title = reminder.title || 'Reminder';
+      const start = new Date(reminder.start);
+      const time = Number.isNaN(start.getTime()) ? '' : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(start);
+      const description = [time, reminder.text].filter(Boolean).join(' · ');
+      const dismiss = button(`Dismiss ${title}`, 'icon-button', 'check');
+      dismiss.addEventListener('click', async () => {
+        dismiss.disabled = true;
+        try {
+          await api(`/reminders/${encodeURIComponent(reminder.id)}/dismiss`, { method: 'POST' });
+          await refreshReminders();
+        } catch (error) {
+          report(error);
+          dismiss.disabled = false;
+        }
+      });
+      list.append(element('div', { className: 'reminder-card' }, icon('calendar'), element('div', {}, element('strong', { textContent: title }), ...(description ? [element('p', { textContent: description })] : [])), dismiss));
+    }
+  }).finally(() => { reminderRefresh = undefined; });
+  return reminderRefresh;
+}
+
+function formatSize(size) {
+  if (typeof size !== 'number' || size <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const power = Math.min(units.length - 1, Math.floor(Math.log(size) / Math.log(1024)));
+  return `${(size / 1024 ** power).toFixed(power > 1 ? 1 : 0)} ${units[power]}`;
+}
+
+function listFrom(payload, key) {
+  return Array.isArray(payload) ? payload : payload?.[key] || [];
+}
+
+function updateMode() {
+  const autonomous = state.settings.mode === 'autonomous';
+  const toggle = byId('mode-toggle');
+  toggle.setAttribute('aria-pressed', String(autonomous));
+  toggle.title = autonomous ? 'Autonomous Agent Mode (Auto-Run in Workspace)' : 'Safe Mode (Confirm Commands)';
+  byId('mode-text').textContent = autonomous ? 'Autonomous Agent Mode' : 'Safe Mode';
+  byId('mode-icon').setAttribute('href', autonomous ? '#icon-bolt' : '#icon-shield');
+}
+
+function updateRouting() {
+  const mode = state.settings.routing_mode;
+  const config = routeModes[mode] || routeModes.auto;
+  const toggle = byId('routing-toggle');
+  toggle.title = config.title;
+  toggle.dataset.mode = mode;
+  toggle.setAttribute('aria-label', `Inference routing, ${config.label}`);
+  byId('routing-label').textContent = config.label;
+  byId('routing-icon').setAttribute('href', `#icon-${config.icon}`);
+  const offline = mode === 'offline';
+  for (const id of ['web-toggle', 'urls-toggle', 'research-toggle']) byId(id).disabled = offline;
+  if (offline) {
+    resetWebInputs();
+    renderAttachments();
+  }
+}
+
+function updateModels() {
+  const select = byId('chat-model');
+  select.replaceChildren();
+  const models = state.status.models || [];
+  const selected = state.settings.model || state.status.default_model;
+  for (const model of models) select.append(new Option(model.name, model.name));
+  if (!models.length) select.append(new Option('No local model', ''));
+  if (models.some((model) => model.name === selected)) select.value = selected;
+  select.disabled = !models.length;
+}
+
+async function refreshStatus() {
+  try {
+    state.status = await api('/status');
+  } catch (error) {
+    byId('connection-dot').className = 'offline';
+    byId('connection-label').textContent = 'Checking connection';
+    byId('connection-subtitle').textContent = 'Retrying automatically';
+    throw error;
+  }
+  const online = (typeof state.status.ollama === 'object' ? state.status.ollama?.available : state.status.ollama) === true;
+  byId('connection-dot').className = online ? 'online' : 'offline';
+  byId('connection-label').textContent = online ? 'Ollama connected' : 'Ollama offline';
+  const modelCount = state.status.models?.length || 0;
+  const setup = state.status.model_setup;
+  const setupActive = ['downloading', 'verifying'].includes(setup?.status);
+  const percentage = setup?.total ? Math.floor(100 * setup.completed / setup.total) : 0;
+  const localState = !modelCount && setupActive ? `Setting up model · ${percentage}%` : `${modelCount} local ${modelCount === 1 ? 'model' : 'models'}`;
+  byId('connection-subtitle').textContent = online ? localState : '127.0.0.1:11434';
+  updateModels();
+  updateSetupProgress();
+}
+
+async function saveSettings(update) {
+  const response = await api('/settings', { method: 'PATCH', body: update });
+  state.settings = { ...state.settings, ...update, ...(response?.settings || response) };
+  updateMode();
+  updateRouting();
+  updateModels();
+}
+
+function threadListItem(thread) {
+  const label = thread.title || 'New chat';
+  const item = button(label, 'thread-button');
+  item.replaceChildren(icon('chat'), element('span', { textContent: label }));
+  if (String(thread.id) === String(state.thread?.id)) item.setAttribute('aria-current', 'true');
+  item.addEventListener('click', () => openThread(thread.id).catch(report));
+  return element('li', {}, item);
+}
+
+function renderProjects() {
+  const list = byId('projects');
+  const entries = [...state.projects].sort((left, right) => Number(right.pinned) - Number(left.pinned) || left.name.localeCompare(right.name));
+  list.replaceChildren();
+  if (!entries.length) list.append(element('p', { className: 'empty-list', textContent: 'No project folders' }));
+  for (const project of entries) {
+    const id = String(project.id);
+    const chats = state.threads.filter((thread) => String(thread.project_id) === id);
+    const options = button(`Options for ${project.name}`, 'icon-button project-options', 'more');
+    options.addEventListener('click', () => projectDialog(project));
+    const label = element('summary', { className: 'project-summary' }, icon('folder'), element('span', { textContent: project.name }));
+    if (project.pinned) label.append(icon('pin'));
+    const details = element('details', { className: 'project-item', open: expandedProjects.get(id) ?? (Boolean(project.pinned) || chats.some(({ id: chatId }) => chatId === state.thread?.id)) }, label);
+    details.addEventListener('toggle', () => expandedProjects.set(id, details.open));
+    details.append(element('ul', { className: 'thread-list project-threads' }, ...(chats.length ? chats.map(threadListItem) : [element('li', { className: 'empty-list', textContent: 'No chats in this view' })])));
+    list.append(element('div', { className: 'project-row' }, details, options));
+  }
+}
+
+function renderThreads() {
+  const list = byId('threads');
+  const knownProjects = new Set(state.projects.map(({ id }) => String(id)));
+  const unfiled = state.threads.filter(({ project_id }) => !knownProjects.has(String(project_id)));
+  list.replaceChildren(...unfiled.map(threadListItem));
+  if (!state.threads.length) list.append(element('li', { className: 'empty-list', textContent: byId('history-query').value ? 'No matching chats' : 'Chats will appear here' }));
+  renderProjects();
+}
+
+async function loadProjects() {
+  state.projects = listFrom(await api('/projects'), 'projects');
+  renderThreads();
+}
+
+async function loadThreads() {
+  const current = ++latestSearch;
+  const query = byId('history-query').value.trim();
+  const threads = listFrom(await api(`/threads${query ? `?q=${encodeURIComponent(query)}` : ''}`), 'threads');
+  if (current !== latestSearch) return;
+  state.threads = threads;
+  renderThreads();
+}
+
+function renderThreadHeader() {
+  byId('thread-title').textContent = state.thread?.title || 'New chat';
+  byId('thread-menu').hidden = !state.thread;
+  renderThreads();
+}
+
+function showConversation() {
+  const hasMessages = state.messages.length > 0;
+  byId('welcome').hidden = hasMessages;
+  byId('messages').hidden = !hasMessages;
+}
+
+function scrollToLatest(force = false) {
+  const scroller = byId('scroll-area');
+  if (force || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 180) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function renderAttachments() {
+  const tray = byId('attachments');
+  tray.replaceChildren();
+  for (const document of state.documents) {
+    const name = document.filename || document.name || 'Document';
+    const remove = button(`Remove ${name}`, 'icon-button', 'close');
+    remove.addEventListener('click', async () => {
+      const threadId = state.thread.id;
+      remove.disabled = true;
+      try {
+        await api(`/threads/${threadId}/documents/${document.id}`, { method: 'DELETE' });
+        if (state.thread?.id !== threadId) return;
+        state.documents = state.documents.filter((item) => item.id !== document.id);
+        renderAttachments();
+      } catch (error) {
+        report(error);
+        remove.disabled = false;
+      }
+    });
+    tray.append(element('span', { className: 'attachment', title: name }, icon('file'), element('span', { textContent: name }), remove));
+  }
+  for (const url of state.urls) {
+    const remove = button(`Remove ${url}`, 'icon-button', 'close');
+    remove.addEventListener('click', () => {
+      state.urls = state.urls.filter((item) => item !== url);
+      renderAttachments();
+    });
+    tray.append(element('span', { className: 'attachment', title: url }, icon('link'), element('span', { textContent: url }), remove));
+  }
+  byId('urls-toggle').setAttribute('aria-pressed', String(state.urls.length > 0));
+  tray.hidden = !tray.childElementCount;
+}
+
+function resetWebInputs() {
+  state.urls = [];
+  state.web = false;
+  state.research = false;
+  byId('web-toggle').setAttribute('aria-pressed', 'false');
+  byId('research-toggle').setAttribute('aria-pressed', 'false');
+}
+
+function clearThread() {
+  ++latestThread;
+  state.thread = null;
+  state.documents = [];
+  state.messages = [];
+  resetWebInputs();
+  state.artifacts = [];
+  localStorage.removeItem('superai-thread');
+  byId('messages').replaceChildren();
+  byId('message').value = '';
+  renderThreadHeader();
+  renderAttachments();
+  showConversation();
+  workbench.reset();
+}
+
+async function openThread(id) {
+  if (state.generation || creatingThread || stopping) return notice('Wait for the current chat to finish before switching.');
+  const request = ++latestThread;
+  const payload = await api(`/threads/${id}`);
+  if (request !== latestThread || state.generation) return;
+  state.thread = payload.thread || payload;
+  state.documents = payload.documents || [];
+  state.messages = payload.messages || [];
+  resetWebInputs();
+  state.artifacts = [];
+  workbench.reset();
+  localStorage.setItem('superai-thread', state.thread.id);
+  byId('messages').replaceChildren();
+  byId('message').value = '';
+  state.messages.forEach((message, index) => appendMessage(message, message.id || index));
+  renderThreadHeader();
+  renderAttachments();
+  showConversation();
+  scrollToLatest(true);
+  closeSidebar();
+}
+
+let creatingThread;
+
+async function ensureThread() {
+  if (state.thread) return state.thread;
+  if (!creatingThread) {
+    creatingThread = api('/threads', { method: 'POST', body: {} }).then((payload) => {
+      state.thread = payload.thread || payload;
+      localStorage.setItem('superai-thread', state.thread.id);
+      renderThreadHeader();
+      loadThreads().catch(report);
+      return state.thread;
+    }).finally(() => { creatingThread = undefined; });
+  }
+  return creatingThread;
+}
+
+function cleanLink(raw) {
+  try {
+    const url = new URL(raw);
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function protectLinks(container) {
+  for (const anchor of container.querySelectorAll('a')) {
+    const href = cleanLink(anchor.getAttribute('href'));
+    if (!href) {
+      anchor.removeAttribute('href');
+      continue;
+    }
+    anchor.href = href;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+  }
+}
+
+function linkCitations(target, sources) {
+  const links = new Map();
+  for (const [index, item] of sources.entries()) {
+    const url = cleanLink(item.url);
+    if (url) links.set(String(item.number || item.index || index + 1), url);
+  }
+  if (!links.size) return;
+  const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    if (node.parentElement.closest('a, code, pre')) continue;
+    const fragments = node.textContent.split(/(\[\d{1,3}\])/);
+    if (fragments.length < 2) continue;
+    node.replaceWith(...fragments.map((fragment) => {
+      const href = /^\[\d{1,3}\]$/.test(fragment) && links.get(fragment.slice(1, -1));
+      return href ? element('a', { href, className: 'inline-citation', target: '_blank', rel: 'noopener noreferrer', textContent: fragment }) : fragment;
+    }));
+  }
+}
+
+function renderMarkdown(target, content, streaming = false, sources = []) {
+  if (!content) {
+    target.replaceChildren(element('p', { className: 'stream-pending', textContent: streaming ? 'Thinking…' : '' }));
+    return;
+  }
+  if (!window.marked || !window.DOMPurify) {
+    target.textContent = content;
+    return;
+  }
+  target.innerHTML = window.DOMPurify.sanitize(window.marked.parse(content, renderOptions), {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['style', 'form', 'button', 'input', 'textarea', 'link', 'iframe', 'img', 'video', 'audio'],
+    FORBID_ATTR: ['style', 'id', 'name', 'ping', 'download']
+  });
+  protectLinks(target);
+  if (Array.isArray(sources)) linkCitations(target, sources);
+  if (!streaming && window.hljs) {
+    for (const code of target.querySelectorAll('pre code[class^="language-"]')) {
+      const language = [...code.classList].find((name) => name.startsWith('language-'))?.slice(9);
+      if (window.hljs.getLanguage(language)) window.hljs.highlightElement(code);
+    }
+  }
+}
+
+function renderSources(target, sources = []) {
+  target.replaceChildren();
+  for (const source of Array.isArray(sources) ? sources : []) {
+    const url = cleanLink(source.url);
+    const title = source.title || source.filename || source.name || (url ? new URL(url).hostname : 'Document');
+    const index = source.number || source.index || target.childElementCount + 1;
+    const label = `[${index}] ${title}`;
+    const node = url ? element('a', { href: url, className: 'source-card', target: '_blank', rel: 'noopener noreferrer', title: label },
+      element('span', { className: 'source-card-index', textContent: String(index) }),
+      element('span', { className: 'source-card-content' }, element('strong', { textContent: title }), element('small', { textContent: new URL(url).hostname })),
+      icon('external')) : element('span', { title: String(source.content || source.snippet || '').slice(0, 320) }, icon('file'), label);
+    if (url) node.setAttribute('aria-label', label);
+    target.append(node);
+  }
+  target.hidden = !target.childElementCount;
+}
+
+function renderRoute(target, route, fallback = '') {
+  target.replaceChildren();
+  if (route) {
+    const name = route.label || route.provider || 'Inference';
+    const label = [name, route.model].filter(Boolean).join(' · ');
+    const badge = element('span', { className: route.privacy_lock ? 'route-result private' : 'route-result' },
+      icon(route.privacy_lock ? 'shield' : route.provider === 'ollama' || route.provider === 'local' ? 'models' : 'cloud'), label);
+    target.append(badge);
+    if (route.reason && typeof route.reason === 'string') target.append(element('span', { textContent: route.reason }));
+  }
+  if (fallback) target.append(element('span', { className: 'route-fallback', textContent: fallback }));
+  target.hidden = !target.childElementCount;
+}
+
+function renderResearch(target, data) {
+  const headline = data.summary || data.message;
+  if (!headline) return;
+  target.replaceChildren(icon('research'), element('span', { textContent: headline }));
+  target.hidden = false;
+}
+
+function addMessageArtifacts(target, content, key) {
+  const artifacts = findArtifacts(content, key);
+  target.replaceChildren();
+  state.artifacts = [...state.artifacts.filter((artifact) => !artifacts.some(({ key }) => key === artifact.key)), ...artifacts];
+  for (const artifact of artifacts) {
+    const open = button(`Open ${artifact.name}`, 'artifact-link');
+    open.replaceChildren(icon('code'), artifact.name);
+    open.addEventListener('click', () => workbench.openArtifact(artifact.key));
+    target.append(open);
+  }
+  target.hidden = !artifacts.length;
+  return artifacts;
+}
+
+function appendMessage(message, key = crypto.randomUUID(), pending = false) {
+  const assistant = message.role !== 'user';
+  const row = element('article', { className: `message ${assistant ? 'assistant' : 'user'}` });
+  row.setAttribute('aria-label', assistant ? 'SuperAI message' : 'Your message');
+  const content = element('div', { className: 'message-body' });
+  const markdown = element('div', { className: assistant ? 'markdown' : '' });
+  const sources = element('div', { className: 'result-links', hidden: true });
+  sources.setAttribute('aria-label', 'Sources');
+  const routing = element('div', { className: 'message-routing', hidden: true, role: 'status' });
+  const research = element('div', { className: 'message-research', hidden: true, role: 'status' });
+  const artifacts = element('div', { className: 'message-artifacts', hidden: true });
+  const activity = element('div');
+  if (assistant) {
+    row.append(element('img', { src: '/static/logo.svg', alt: '' }));
+    renderMarkdown(markdown, message.content, pending, message.sources);
+    renderSources(sources, message.sources);
+    if (message.route) renderRoute(routing, message.route);
+    if (!pending) addMessageArtifacts(artifacts, message.content || '', key);
+  } else {
+    markdown.textContent = message.content;
+  }
+  content.append(activity, routing, research, sources, markdown, artifacts);
+  row.append(content);
+  byId('messages').append(row);
+  return { key, row, markdown, sources, artifacts, activity, routing, research };
+}
+
+function activityPanel(target) {
+  const existing = target.querySelector('.activity-stack');
+  if (existing) return existing;
+  const rows = element('div', { className: 'activity-stack' });
+  const title = element('summary', { className: 'activity-heading' }, icon('terminal'), 'Agent activity');
+  target.append(element('details', { className: 'activity-panel', open: true }, title, rows));
+  return rows;
+}
+
+function recordActivity(target, type, event) {
+  const list = activityPanel(target);
+  if (type === 'plan') {
+    const steps = Array.isArray(event.steps) ? event.steps.filter((step) => typeof step === 'string') : [];
+    if (!steps.length) return;
+    const plan = element('ol', {}, ...steps.map((step) => element('li', { textContent: step })));
+    list.append(element('details', { className: 'activity-log', open: true }, element('summary', { textContent: `Planner · ${steps.length} ${steps.length === 1 ? 'step' : 'steps'}` }), plan));
+    return;
+  }
+  if (type === 'stage') {
+    const name = String(event.agent || 'Agent');
+    const status = String(event.status || '').replaceAll('_', ' ');
+    const detail = String(event.summary || '');
+    const prior = [...list.children].find((item) => item.dataset.agent === name && item.dataset.summary === detail);
+    const item = prior || element('details', { className: 'activity-log' });
+    item.dataset.agent = name;
+    item.dataset.summary = detail;
+    const heading = element('summary', {}, name, ...(status ? [element('span', { className: 'activity-status', textContent: status })] : []));
+    item.replaceChildren(heading, ...(detail ? [element('p', { textContent: detail })] : []));
+    if (!prior) list.append(item);
+    return;
+  }
+  const output = event.result;
+  const action = String(event.action || event.label || 'Workspace activity').replaceAll('_', ' ');
+  const details = element('details', { className: 'activity-log' });
+  details.append(element('summary', { textContent: [action, event.path, output?.exit_code != null ? `exit ${output.exit_code}` : ''].filter(Boolean).join(' · ') }));
+  const log = typeof output === 'string' ? output : [output?.stdout, output?.stderr, output?.message, output?.error].filter(Boolean).join('\n');
+  if (log) details.append(element('pre', { textContent: log }));
+  list.append(details);
+  workbench.noteTool(event);
+}
+
+function showApproval(approval) {
+  const container = byId('approvals');
+  const action = String(approval.action || 'Run').replaceAll('_', ' ');
+  const label = approval.external ? [action, approval.label].filter(Boolean).join(' · ') : `${action} ${approval.path || 'workspace operation'}`;
+  const allow = button(approval.external ? 'Approve & Execute' : 'Approve once', 'button primary');
+  const deny = button('Deny');
+  const actions = element('div', { className: 'form-actions' }, allow, deny);
+  const card = element('div', { className: 'approval-card' }, element('strong', { textContent: approval.external ? 'External action approval' : 'Workspace approval' }), element('p', { textContent: label }));
+  if (approval.preview) card.append(element('pre', { textContent: errorText(approval.preview) }));
+  card.append(actions);
+  container.append(card);
+  container.hidden = false;
+  const decide = async (permit) => {
+    allow.disabled = deny.disabled = true;
+    try {
+      await api(`/approvals/${encodeURIComponent(approval.id)}`, { method: 'POST', body: { allow: permit } });
+      card.remove();
+      container.hidden = !container.childElementCount;
+    } catch (error) {
+      allow.disabled = deny.disabled = false;
+      report(error);
+    }
+  };
+  allow.addEventListener('click', () => decide(true));
+  deny.addEventListener('click', () => decide(false));
+}
+
+function updateGenerating(active) {
+  byId('send-icon').setAttribute('href', active ? '#icon-stop' : '#icon-arrow-up');
+  const send = byId('send-button');
+  const label = active ? 'Stop response' : 'Send message';
+  send.name = active ? 'stop' : 'send';
+  send.setAttribute('aria-label', label);
+  send.title = label;
+  byId('composer-status').textContent = active ? 'Generating locally…' : 'Enter to send · Shift + Enter for a new line';
+}
+
+function stopWork(quiet = false) {
+  if (stopping) return stopping;
+  const generation = state.generation;
+  const hadWork = Boolean(generation || workbench.isRunning());
+  const stop = byId('kill-switch');
+  stop.disabled = true;
+  stopSpeaking();
+  if (!quiet || hadWork) notice('Stopping active work…');
+  stopping = api('/stop', { method: 'POST' }).then((result) => {
+    generation?.abort();
+    if (result.subprocesses) workbench.noteStop(result.subprocesses);
+    const approvals = byId('approvals');
+    approvals.replaceChildren();
+    approvals.hidden = true;
+    if (hadWork || result.cancelled || result.subprocesses) notice('Active work stopped.');
+    else if (!quiet) notice('No active work to stop.');
+  }).catch((error) => {
+    generation?.abort();
+    if (!quiet || hadWork) report(error);
+  }).finally(() => {
+    stopping = null;
+    stop.disabled = false;
+  });
+  return stopping;
+}
+
+async function sendMessage(event) {
+  event.preventDefault();
+  if (stopping) return;
+  if (state.generation) return stopWork();
+  const input = byId('message');
+  const content = input.value.trim();
+  if (!content) return;
+  const controller = new AbortController();
+  state.generation = controller;
+  updateGenerating(true);
+  notice('');
+  let assistant;
+  let total = '';
+  let complete = false;
+  let cancelled = false;
+  let shownSources = [];
+  let route;
+  let fallback = '';
+  let frame = 0;
+  try {
+    const thread = await ensureThread();
+    if (controller.signal.aborted) return;
+    const message = { role: 'user', content };
+    state.messages.push(message);
+    appendMessage(message);
+    input.value = '';
+    assistant = appendMessage({ role: 'assistant', content: '' }, undefined, true);
+    showConversation();
+    scrollToLatest(true);
+    const body = { message: content, agent: state.agent, routing_mode: state.settings.routing_mode };
+    const model = byId('chat-model').value;
+    if (model) body.model = model;
+    if (state.web) {
+      body.web_query = Array.from(content).slice(0, 400).join('');
+      state.web = false;
+      byId('web-toggle').setAttribute('aria-pressed', 'false');
+    }
+    if (state.research) {
+      body.deep_research = true;
+      state.research = false;
+      byId('research-toggle').setAttribute('aria-pressed', 'false');
+    }
+    if (state.urls.length) {
+      body.urls = [...state.urls];
+      state.urls = [];
+      renderAttachments();
+    }
+    await stream(`/threads/${thread.id}/chat`, body, (type, data) => {
+      if (type === 'token') {
+        total += data.content || '';
+        if (!frame) frame = requestAnimationFrame(() => {
+          frame = 0;
+          renderMarkdown(assistant.markdown, total, true, shownSources);
+          scrollToLatest();
+        });
+      } else if (type === 'sources') {
+        shownSources = data.sources || [];
+        renderSources(assistant.sources, shownSources);
+      } else if (type === 'route') {
+        route = data;
+        renderRoute(assistant.routing, route, fallback);
+      } else if (type === 'reset') {
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        total = '';
+        fallback = data.message || data.reason || 'Trying the next available model.';
+        renderRoute(assistant.routing, route, fallback);
+        renderMarkdown(assistant.markdown, '', true);
+      } else if (type === 'research') {
+        renderResearch(assistant.research, data);
+      } else if (type === 'approval') {
+        showApproval(data);
+      } else if (['plan', 'stage', 'tool'].includes(type)) {
+        recordActivity(assistant.activity, type, data);
+        scrollToLatest();
+      } else if (type === 'warning') {
+        if (route && route.provider !== 'ollama' && route.provider !== 'local' && data.message) {
+          fallback = data.message;
+          renderRoute(assistant.routing, route, fallback);
+        } else notice(data.message || 'A workspace step failed.', true);
+      } else if (type === 'done') {
+        if (data.message && typeof data.message === 'object') {
+          total = data.message.content ?? total;
+          shownSources = data.message.sources ?? shownSources;
+          route = data.message.route || route;
+        }
+        complete = true;
+      } else if (type === 'cancelled') {
+        cancelled = true;
+        notice('Active work stopped.');
+      } else if (type === 'error') {
+        throw new Error(data.message || 'Generation failed.');
+      }
+    }, controller.signal);
+    cancelled ||= controller.signal.aborted;
+    if (!complete && !cancelled) throw new Error('The response ended early.');
+  } catch (error) {
+    if (controller.signal.aborted || error.name === 'AbortError') cancelled = true;
+    else report(error);
+  } finally {
+    if (frame) cancelAnimationFrame(frame);
+    state.generation = null;
+    updateGenerating(false);
+    byId('approvals').replaceChildren();
+    byId('approvals').hidden = true;
+    if (assistant && total) {
+      state.messages.push({ role: 'assistant', content: total, sources: shownSources, route });
+      renderMarkdown(assistant.markdown, total, false, shownSources);
+      renderSources(assistant.sources, shownSources);
+      const artifacts = addMessageArtifacts(assistant.artifacts, total, assistant.key);
+      if (artifacts.length) workbench.openArtifact(artifacts.find(({ extension }) => extension === 'html')?.key || artifacts[0].key);
+      if (complete && state.speaking) readAloud(total, state.status.voice?.tts).catch(report);
+    } else if (assistant) {
+      const keepActivity = Boolean(assistant.activity.childElementCount || route);
+      if (keepActivity) renderMarkdown(assistant.markdown, cancelled ? 'The run stopped before a reply.' : 'The run ended before a reply.');
+      else assistant.row.remove();
+      const threadId = state.thread.id;
+      api(`/threads/${threadId}`).then(({ messages }) => {
+        if (keepActivity || state.generation || state.thread?.id !== threadId || messages?.length >= state.messages.length) return;
+        const last = state.messages.at(-1);
+        if (last?.role !== 'user' || last.content !== content) return;
+        state.messages.pop();
+        byId('messages').lastElementChild?.remove();
+        showConversation();
+        if (!input.value) input.value = content;
+      }).catch(report);
+    }
+    if (state.thread) {
+      const threadId = state.thread.id;
+      api(`/threads/${threadId}`).then((payload) => {
+        if (!state.generation && state.thread?.id === threadId && payload.thread) {
+          state.thread = payload.thread;
+          renderThreadHeader();
+        }
+      }).catch(report);
+      loadThreads().catch(report);
+    }
+    refreshStatus().catch(report);
+    scrollToLatest(true);
+  }
+}
+
+async function uploadDocuments(files) {
+  if (!files.length) return;
+  const thread = await ensureThread();
+  notice('Indexing documents…');
+  const failures = [];
+  for (const file of files) {
+    const body = new FormData();
+    body.append('file', file);
+    try {
+      const payload = await api(`/threads/${thread.id}/documents`, { method: 'POST', body });
+      if (state.thread?.id !== thread.id) continue;
+      state.documents.push(payload.document || payload);
+      renderAttachments();
+    } catch (error) {
+      failures.push(`${file.name}: ${error.message}`);
+    }
+  }
+  notice(failures.length ? failures.join(' · ') : 'Documents indexed.', Boolean(failures.length));
+}
+
+function openDialog(title, children, className = '') {
+  const dialog = byId('dialog');
+  dialog.className = className;
+  byId('dialog-title').textContent = title;
+  byId('dialog-body').replaceChildren(...children);
+  if (!dialog.open) dialog.showModal();
+}
+
+function field(label, input, help) {
+  const id = `field-label-${++fieldSequence}`;
+  input.setAttribute('aria-labelledby', id);
+  const row = element('label', { className: 'field' }, element('span', { id, textContent: label }), input);
+  if (help) {
+    const helpId = `${id}-help`;
+    input.setAttribute('aria-describedby', helpId);
+    row.append(element('small', { id: helpId, textContent: help }));
+  }
+  return row;
+}
+
+function formWithAction(fields, label, submit) {
+  const form = element('form', { className: 'dialog-form' }, ...fields);
+  const error = element('div', { className: 'dialog-error', role: 'alert' });
+  const action = element('button', { type: 'submit', className: 'button primary', textContent: label });
+  form.append(error, element('div', { className: 'form-actions' }, action));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    action.disabled = true;
+    error.textContent = '';
+    try {
+      await submit();
+    } catch (failure) {
+      error.textContent = failure.message;
+    } finally {
+      action.disabled = false;
+    }
+  });
+  return form;
+}
+
+const personas = {
+  general: 'You are SuperAI, a local assistant. Give clear, practical answers and use Markdown when it makes your answer easier to read.',
+  coder: 'You are a software engineering partner. Ask for missing requirements, write readable code, and explain what you verified.',
+  writer: 'You are a creative writing partner. Match the requested voice, tone, and audience, and keep the author’s intent at the center.'
+};
+
+function settingsDialog() {
+  const prompt = element('textarea', { rows: 5, maxLength: 10000, value: state.settings.system_prompt || '', placeholder: 'Write your own system instructions or load a persona.' });
+  const persona = element('select', {}, new Option('Custom', ''), new Option('General assistant', 'general'), new Option('Coding partner', 'coder'), new Option('Creative writer', 'writer'));
+  persona.value = Object.keys(personas).find((key) => personas[key] === prompt.value) || '';
+  persona.addEventListener('change', () => {
+    if (persona.value) prompt.value = personas[persona.value];
+  });
+  prompt.addEventListener('input', () => { persona.value = ''; });
+  const temperature = element('input', { type: 'number', min: 0, max: 2, step: .05, required: true, value: state.settings.temperature });
+  const context = element('input', { type: 'number', min: 2048, max: 16384, step: 1, required: true, value: state.settings.num_ctx });
+  const form = formWithAction([
+    field('Persona preset', persona), field('System prompt', prompt),
+    element('div', { className: 'settings-row' }, field('Temperature', temperature, '0–2'), field('Context length', context, 'Up to 16,384 tokens'))
+  ], 'Save settings', async () => {
+    await saveSettings({ system_prompt: prompt.value, temperature: Number(temperature.value), num_ctx: Number(context.value) });
+    byId('dialog').close();
+    notice('Settings saved.');
+  });
+  openDialog('Settings', [form]);
+}
+
+function modeDialog() {
+  const safe = button('Safe Mode', state.settings.mode === 'safe' ? 'button primary' : 'button');
+  const autonomous = button('Autonomous Agent Mode', state.settings.mode === 'autonomous' ? 'button primary' : 'button');
+  const error = element('div', { className: 'dialog-error', role: 'alert', hidden: true });
+  const update = async (mode) => {
+    safe.disabled = autonomous.disabled = true;
+    error.hidden = true;
+    try {
+      await saveSettings({ mode });
+      if (error.isConnected) byId('dialog').close();
+    } catch (failure) {
+      error.textContent = failure.message;
+      error.hidden = false;
+    } finally {
+      safe.disabled = autonomous.disabled = false;
+    }
+  };
+  safe.addEventListener('click', () => update('safe'));
+  autonomous.addEventListener('click', () => update('autonomous'));
+  openDialog('Execution mode', [
+    element('div', {}, element('strong', { textContent: 'Safe Mode' }), element('p', { textContent: 'Confirm commands before running them.' })),
+    element('div', {}, element('strong', { textContent: 'Autonomous Agent Mode' }), element('p', { textContent: 'Run agent code in the workspace sandbox. External actions still require approval.' })),
+    element('div', { className: 'form-actions' }, safe, autonomous), error
+  ]);
+}
+
+function routingDialog() {
+  const error = element('div', { className: 'dialog-error', role: 'alert', hidden: true });
+  const controls = [];
+  const selectMode = async (routing_mode) => {
+    for (const control of controls) control.disabled = true;
+    error.hidden = true;
+    try {
+      await saveSettings({ routing_mode });
+      if (error.isConnected) byId('dialog').close();
+    } catch (failure) {
+      error.textContent = failure.message;
+      error.hidden = false;
+    } finally {
+      for (const control of controls) control.disabled = false;
+    }
+  };
+  for (const [id, mode] of Object.entries(routeModes)) {
+    const control = button(mode.title, 'route-choice');
+    control.replaceChildren(icon(mode.icon), element('span', {}, element('strong', { textContent: mode.title }), element('small', { textContent: mode.description })));
+    control.setAttribute('aria-label', mode.title);
+    control.setAttribute('aria-pressed', String(state.settings.routing_mode === id));
+    control.addEventListener('click', () => selectMode(id));
+    controls.push(control);
+  }
+  openDialog('Inference routing', [element('div', { className: 'route-choices' }, ...controls),
+    element('p', { className: 'dialog-note', textContent: 'Selected cloud providers receive eligible prompts. Private connected data, attachments and private chat context stay on this device.' }), error]);
+}
+
+async function modelsDialog() {
+  const installed = element('ul', { className: 'dialog-list' });
+  const setupProgress = element('div', { id: 'model-setup-progress', className: 'pull-progress', hidden: true },
+    element('span', { role: 'status' }), element('progress', { max: 1 }));
+  for (const model of state.status.models || []) {
+    const local = model.loaded_size || model.size_vram;
+    const sizes = `Disk ${formatSize(model.size)} · ${local ? `Resident ${formatSize(local)}${model.processor ? ` · ${model.processor}` : ''}` : 'Idle'}`;
+    const select = button(model.name === byId('chat-model').value ? 'Selected' : 'Select');
+    select.disabled = model.name === byId('chat-model').value;
+    select.addEventListener('click', () => saveSettings({ model: model.name }).then(modelsDialog).catch(report));
+    installed.append(element('li', {}, element('div', { className: 'entry-content' }, element('strong', { textContent: model.name }), element('small', { textContent: sizes })), select));
+  }
+  if (!installed.childElementCount) installed.append(element('li', { textContent: 'No models installed.' }));
+  const presets = Array.isArray(state.status.presets) ? state.status.presets : [];
+  const suggestion = element('select', {}, new Option('Choose a preset', ''));
+  for (const preset of presets) suggestion.append(new Option(`${preset.label || preset.name} · ${preset.name}`, preset.name));
+  const name = element('input', { type: 'text', required: true, placeholder: 'qwen2.5-coder:7b', maxLength: 145, spellcheck: false });
+  suggestion.addEventListener('change', () => { if (suggestion.value) name.value = suggestion.value; });
+  const progressText = element('span', { role: 'status' });
+  const progress = element('progress', { max: 1 });
+  const progressBox = element('div', { className: 'pull-progress', hidden: true }, progressText, progress);
+  const fields = [field('Model name', name, 'Pulls download files from the Ollama registry.')];
+  if (presets.length) fields.unshift(field('Model preset', suggestion));
+  const form = formWithAction(fields, 'Pull model', async () => {
+    progressBox.hidden = false;
+    progressText.textContent = 'Connecting to the registry…';
+    progress.removeAttribute('value');
+    let complete = false;
+    await stream('/models/pull', { model: name.value.trim() }, (type, data) => {
+      if (type === 'error') throw new Error(data.message || 'Model pull failed.');
+      if (type === 'done') {
+        complete = true;
+        progress.value = 1;
+        progressText.textContent = 'Download complete.';
+      } else if (type === 'progress') {
+        progressText.textContent = data.status || 'Downloading…';
+        if (data.total > 0 && data.completed >= 0) {
+          progress.value = Math.min(1, data.completed / data.total);
+          progressText.textContent += ` · ${formatSize(data.completed)} of ${formatSize(data.total)}`;
+        } else progress.removeAttribute('value');
+      }
+    });
+    if (!complete) throw new Error('The model download ended before it completed.');
+    await refreshStatus();
+    if (byId('dialog').open && byId('dialog-title').textContent === 'Model manager') await modelsDialog();
+    notice(`Downloaded ${name.value.trim()}.`);
+  });
+  const refresh = button('Refresh models');
+  refresh.addEventListener('click', async () => {
+    refresh.disabled = true;
+    try {
+      await refreshStatus();
+      await modelsDialog();
+    } catch (error) {
+      report(error);
+      refresh.disabled = false;
+    }
+  });
+  openDialog('Model manager', [installed, setupProgress, form, progressBox, element('div', { className: 'form-actions' }, refresh)]);
+  updateSetupProgress();
+}
+
+function updateSetupProgress() {
+  const panel = byId('model-setup-progress');
+  if (!panel) return;
+  const setup = state.status.model_setup;
+  panel.hidden = !setup?.status || setup.status === 'complete';
+  if (panel.hidden) return;
+  const progress = panel.querySelector('progress');
+  const amount = setup.total ? ` · ${formatSize(setup.completed)} of ${formatSize(setup.total)}` : '';
+  const labels = { downloading: 'Downloading', verifying: 'Verifying', interrupted: 'Download paused' };
+  panel.querySelector('span').textContent = `${labels[setup.status] || 'Setting up'} ${setup.model}${amount}`;
+  if (setup.total) progress.value = Math.min(1, setup.completed / setup.total);
+  else progress.removeAttribute('value');
+}
+
+let dialogRequest = 0;
+
+async function collectionDialog(kind, selected) {
+  const request = ++dialogRequest;
+  const pins = kind === 'pins';
+  const heading = pins ? 'Pinned prompts' : 'Long-term memory';
+  if (!byId('dialog').open || byId('dialog-title').textContent !== heading) openDialog(heading, [element('p', { textContent: 'Loading…' })]);
+  let entries;
+  try {
+    entries = listFrom(await api(`/${kind}`), kind);
+  } catch (error) {
+    if (request === dialogRequest && byId('dialog').open && byId('dialog-title').textContent === heading) openDialog(heading, [element('p', { textContent: error.message })]);
+    return;
+  }
+  if (request !== dialogRequest || !byId('dialog').open || byId('dialog-title').textContent !== heading) return;
+  const list = element('ul', { className: 'dialog-list' });
+  for (const entry of entries) {
+    const remove = button(pins ? 'Delete pinned prompt' : 'Delete memory', 'icon-button', 'trash');
+    const edit = button(pins ? 'Edit pinned prompt' : 'Edit memory', 'icon-button', 'pen');
+    const actions = element('div', { className: 'form-actions' }, edit, remove);
+    if (pins) {
+      const use = button('Use');
+      use.addEventListener('click', () => {
+        byId('dialog').close();
+        const composer = byId('message');
+        composer.value = entry.content;
+        composer.focus();
+      });
+      actions.prepend(use);
+    }
+    edit.addEventListener('click', () => collectionDialog(kind, entry));
+    remove.addEventListener('click', async () => {
+      remove.disabled = true;
+      try {
+        await api(`/${kind}/${entry.id}`, { method: 'DELETE' });
+        await collectionDialog(kind);
+      } catch (error) {
+        report(error);
+        remove.disabled = false;
+      }
+    });
+    const entryContent = element('div', { className: 'entry-content' });
+    if (pins) entryContent.append(element('strong', { textContent: entry.title || 'Prompt' }));
+    entryContent.append(element(pins ? 'small' : 'span', { textContent: entry.content }));
+    list.append(element('li', {}, entryContent, actions));
+  }
+  const title = element('input', { type: 'text', required: true, maxLength: 120, value: selected?.title || '', placeholder: 'Prompt name' });
+  const content = element('textarea', { required: true, rows: 3, maxLength: 4000, value: selected?.content || '', placeholder: pins ? 'Write a reusable prompt.' : 'I prefer concise summaries with bullet points.' });
+  const fields = [field(pins ? 'Prompt' : 'Fact or preference', content)];
+  if (pins) fields.unshift(field('Title', title));
+  const form = formWithAction(fields, selected ? 'Save changes' : pins ? 'Pin prompt' : 'Save memory', async () => {
+    const body = { content: content.value.trim() };
+    if (pins) body.title = title.value.trim();
+    await api(`/${kind}${selected ? `/${selected.id}` : ''}`, { method: selected ? 'PATCH' : 'POST', body });
+    await collectionDialog(kind);
+  });
+  openDialog(heading, [...(list.childElementCount ? [list] : []), form]);
+}
+
+function urlsDialog() {
+  const urls = element('textarea', { value: state.urls.join('\n'), rows: 4, placeholder: 'https://example.com/article', spellcheck: false });
+  const form = formWithAction([field('URLs, one per line', urls, 'SuperAI fetches these public pages when you send your message.')], 'Apply URLs', async () => {
+    const input = urls.value.split('\n').map((value) => value.trim()).filter(Boolean);
+    const valid = input.map(cleanLink);
+    if (valid.some((value) => !value)) throw new Error('Enter a full HTTP or HTTPS URL on each line.');
+    if (valid.some((value) => value.length > 2048)) throw new Error('Enter URLs under 2,049 characters.');
+    if (valid.length > 4) throw new Error('Enter up to four URLs.');
+    state.urls = [...new Set(valid)];
+    renderAttachments();
+    byId('dialog').close();
+  });
+  openDialog('Read web pages', [form]);
+}
+
+function projectDialog(project = null) {
+  const name = element('input', { type: 'text', required: true, maxLength: 120, value: project?.name || '', placeholder: 'Project name' });
+  const pin = element('input', { type: 'checkbox', checked: project?.pinned ?? true });
+  const form = formWithAction([field('Folder name', name), element('label', { className: 'hub-toggle' }, pin, 'Pin to sidebar')], project ? 'Save project' : 'Create project', async () => {
+    const result = await api(project ? `/projects/${project.id}` : '/projects', { method: project ? 'PATCH' : 'POST', body: { name: name.value.trim(), pinned: pin.checked } });
+    const id = result?.project?.id ?? result?.id ?? project?.id;
+    if (id != null) expandedProjects.set(String(id), true);
+    await loadProjects();
+    byId('dialog').close();
+  });
+  const children = [form];
+  if (project) {
+    const remove = button('Remove folder…', 'button danger');
+    remove.addEventListener('click', () => {
+      const confirm = formWithAction([element('p', { textContent: `Remove “${project.name}”? Its chats will move to the main chat list.` })], 'Remove folder', async () => {
+        await api(`/projects/${project.id}`, { method: 'DELETE' });
+        expandedProjects.delete(String(project.id));
+        if (String(state.thread?.project_id) === String(project.id)) state.thread.project_id = null;
+        await Promise.all([loadProjects(), loadThreads()]);
+        byId('dialog').close();
+      });
+      openDialog('Remove project folder', [confirm]);
+    });
+    children.push(element('div', { className: 'form-actions' }, remove));
+  }
+  openDialog(project ? 'Project folder options' : 'New project folder', children);
+}
+
+function threadDialog() {
+  const thread = state.thread;
+  if (!thread) return;
+  const title = element('input', { type: 'text', required: true, maxLength: 120, value: thread.title });
+  const folder = element('select', {}, new Option('No project', ''), ...state.projects.map(({ name, id }) => new Option(name, String(id))));
+  folder.value = thread.project_id == null ? '' : String(thread.project_id);
+  const form = formWithAction([field('Chat title', title), field('Project folder', folder)], 'Save chat options', async () => {
+    const projectId = folder.value ? Number(folder.value) : null;
+    const result = await api(`/threads/${thread.id}`, { method: 'PATCH', body: { title: title.value.trim(), project_id: projectId } });
+    state.thread = result.thread || result;
+    if (projectId != null) expandedProjects.set(String(projectId), true);
+    renderThreadHeader();
+    await loadThreads();
+    byId('dialog').close();
+  });
+  const remove = button('Delete chat…', 'button danger');
+  remove.disabled = Boolean(state.generation);
+  remove.addEventListener('click', () => {
+    const confirm = formWithAction([element('p', { textContent: `Permanently delete “${thread.title}” and its messages and documents?` })], 'Delete chat', async () => {
+      await api(`/threads/${thread.id}`, { method: 'DELETE' });
+      clearThread();
+      await loadThreads();
+      byId('dialog').close();
+    });
+    openDialog('Delete chat', [confirm]);
+  });
+  openDialog('Chat options', [form, element('div', { className: 'form-actions' }, remove)]);
+}
+
+function closeSidebar() {
+  byId('app').classList.remove('sidebar-open');
+  syncSidebar();
+}
+
+const narrowScreen = matchMedia('(max-width: 760px)');
+
+function syncSidebar() {
+  const app = byId('app');
+  const open = narrowScreen.matches ? app.classList.contains('sidebar-open') : !app.classList.contains('sidebar-collapsed');
+  byId('sidebar-toggle').setAttribute('aria-expanded', String(open));
+}
+
+function toggleSidebar() {
+  const app = byId('app');
+  if (narrowScreen.matches) app.classList.toggle('sidebar-open');
+  else localStorage.setItem('superai-sidebar-collapsed', String(app.classList.toggle('sidebar-collapsed')));
+  syncSidebar();
+}
+
+function newChat() {
+  if (state.generation || creatingThread || stopping) return notice('Wait for the current chat to finish.');
+  notice('');
+  clearThread();
+  closeSidebar();
+  byId('message').focus();
+}
+
+const connectionsHub = createConnectionsHub({ api, byId, button, element, field, icon, openDialog, formWithAction });
+const workbench = createWorkbench({
+  api, fetchApi, button, byId, element, field, formWithAction, getArtifacts: () => state.artifacts,
+  getMode: () => state.settings.mode, icon, notice, openDialog, report, formatSize
+});
+
+function initEvents() {
+  byId('new-thread').addEventListener('click', newChat);
+  byId('new-project').addEventListener('click', () => projectDialog());
+  byId('extension-badge').addEventListener('click', connectionsHub.open);
+  let searchTimer;
+  byId('history-query').addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadThreads().catch(report), 160);
+  });
+  byId('app').classList.toggle('sidebar-collapsed', localStorage.getItem('superai-sidebar-collapsed') === 'true');
+  syncSidebar();
+  narrowScreen.addEventListener('change', closeSidebar);
+  byId('sidebar-toggle').addEventListener('click', toggleSidebar);
+  byId('sidebar-scrim').addEventListener('click', closeSidebar);
+  byId('app').addEventListener('click', (event) => {
+    if (byId('app').classList.contains('sidebar-open') && !event.target.closest('.sidebar, #sidebar-toggle')) closeSidebar();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !event.isComposing) {
+      if (state.generation || workbench.isRunning() || stopping) {
+        event.preventDefault();
+        stopWork();
+      } else if (!byId('dialog').open) {
+        if (byId('app').classList.contains('sidebar-open')) closeSidebar();
+        else stopWork(true);
+      }
+      return;
+    }
+    const shortcut = event.ctrlKey || event.metaKey ? event.key.toLowerCase() : '';
+    if (shortcut === 'e') {
+      event.preventDefault();
+      closeSidebar();
+      connectionsHub.open();
+    } else if (shortcut === 'n' && !byId('dialog').open) {
+      event.preventDefault();
+      newChat();
+    } else if (shortcut === 'k' && !byId('dialog').open) {
+      event.preventDefault();
+      if (narrowScreen.matches) byId('app').classList.add('sidebar-open');
+      else byId('app').classList.remove('sidebar-collapsed');
+      syncSidebar();
+      byId('history-query').focus();
+    }
+  });
+  for (const trigger of document.querySelectorAll('[data-dialog]')) {
+    trigger.addEventListener('click', () => {
+      const kind = trigger.dataset.dialog;
+      closeSidebar();
+      if (kind === 'settings') settingsDialog();
+      else if (kind === 'models') modelsDialog().catch(report);
+      else if (kind === 'connections') connectionsHub.open();
+      else collectionDialog(kind).catch(report);
+    });
+  }
+  byId('dialog-close').addEventListener('click', () => byId('dialog').close());
+  byId('mode-toggle').addEventListener('click', modeDialog);
+  byId('routing-toggle').addEventListener('click', routingDialog);
+  byId('kill-switch').addEventListener('click', () => stopWork());
+  byId('thread-menu').addEventListener('click', threadDialog);
+  byId('urls-toggle').addEventListener('click', urlsDialog);
+  workbench.bind();
+  byId('chat-model').addEventListener('change', () => saveSettings({ model: byId('chat-model').value }).catch((error) => {
+    report(error);
+    updateModels();
+  }));
+  byId('chat-form').addEventListener('submit', sendMessage);
+  byId('send-button').addEventListener('click', (event) => {
+    if (!state.generation) return;
+    event.preventDefault();
+    stopWork();
+  });
+  byId('message').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+    event.preventDefault();
+    if (!state.generation && byId('message').value.trim()) byId('chat-form').requestSubmit();
+  });
+  for (const prompt of document.querySelectorAll('[data-prompt]')) {
+    prompt.addEventListener('click', () => {
+      byId('message').value = prompt.dataset.prompt;
+      byId('message').focus();
+    });
+  }
+  const web = byId('web-toggle');
+  const research = byId('research-toggle');
+  web.addEventListener('click', () => {
+    state.web = !state.web;
+    web.setAttribute('aria-pressed', String(state.web));
+    if (state.web) {
+      state.research = false;
+      research.setAttribute('aria-pressed', 'false');
+    }
+  });
+  research.addEventListener('click', () => {
+    state.research = !state.research;
+    research.setAttribute('aria-pressed', String(state.research));
+    if (state.research) {
+      state.web = false;
+      web.setAttribute('aria-pressed', 'false');
+    }
+  });
+  const agentControls = [byId('agent-toggle'), byId('sidebar-agent-toggle')];
+  for (const toggle of agentControls) toggle.addEventListener('click', () => {
+    state.agent = !state.agent;
+    for (const control of agentControls) control.setAttribute('aria-pressed', String(state.agent));
+  });
+  byId('upload').addEventListener('click', () => byId('document-input').click());
+  byId('document-input').addEventListener('change', (event) => {
+    uploadDocuments([...event.target.files]).catch(report);
+    event.target.value = '';
+  });
+  let dragDepth = 0;
+  const conversation = byId('conversation');
+  const isFileDrag = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
+  conversation.addEventListener('dragenter', (event) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    ++dragDepth;
+    byId('drop-overlay').hidden = false;
+  });
+  conversation.addEventListener('dragover', (event) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  conversation.addEventListener('dragleave', (event) => {
+    if (!isFileDrag(event)) return;
+    if (--dragDepth <= 0) byId('drop-overlay').hidden = true;
+  });
+  conversation.addEventListener('drop', (event) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    byId('drop-overlay').hidden = true;
+    uploadDocuments([...event.dataTransfer.files]).catch(report);
+  });
+  window.addEventListener('dragover', (event) => { if (isFileDrag(event)) event.preventDefault(); });
+  window.addEventListener('drop', (event) => { if (isFileDrag(event)) event.preventDefault(); });
+  const voice = byId('voice-toggle');
+  voice.addEventListener('click', () => {
+    state.speaking = !state.speaking;
+    voice.setAttribute('aria-pressed', String(state.speaking));
+    if (!state.speaking) stopSpeaking();
+  });
+  const microphone = byId('mic-toggle');
+  microphone.addEventListener('click', async () => {
+    if (state.stopListening) {
+      state.stopListening();
+      microphone.disabled = true;
+      return;
+    }
+    microphone.disabled = true;
+    const onEnd = () => {
+      state.stopListening = null;
+      microphone.disabled = false;
+      microphone.setAttribute('aria-pressed', 'false');
+      microphone.title = 'Record an offline voice message';
+    };
+    try {
+      state.stopListening = await startListening({ vosk: state.status.voice?.stt, onEnd, onError: report, onTranscript: (text) => {
+        const input = byId('message');
+        input.value = [input.value.trim(), text.trim()].filter(Boolean).join(' ');
+        input.focus();
+      } });
+      microphone.setAttribute('aria-pressed', 'true');
+      microphone.title = 'Stop recording';
+      microphone.disabled = false;
+    } catch (error) {
+      onEnd();
+      report(error);
+    }
+  });
+}
+
+async function init() {
+  initEvents();
+  const [settings, , threads, projects] = await Promise.allSettled([api('/settings'), refreshStatus(), loadThreads(), loadProjects(), connectionsHub.refresh()]);
+  if (settings.status === 'fulfilled') {
+    state.settings = { ...state.settings, ...(settings.value.settings || settings.value) };
+    updateMode();
+    updateRouting();
+    updateModels();
+  } else report(settings.reason);
+  if (threads.status === 'rejected') report(threads.reason);
+  if (projects.status === 'rejected') report(projects.reason);
+  const saved = localStorage.getItem('superai-thread');
+  if (saved && state.threads.some((thread) => String(thread.id) === saved)) await openThread(saved);
+  refreshReminders().catch(() => {});
+  setInterval(() => refreshReminders().catch(() => {}), 30000);
+  setInterval(() => refreshStatus().catch(() => {}), 20000);
+}
+
+init().catch(report);
