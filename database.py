@@ -5,8 +5,10 @@ import re
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
+from heapq import nlargest
 from pathlib import Path
 from threading import RLock
+from unicodedata import category, normalize
 
 DEFAULT_SETTINGS = {
     "model": "qwen2.5-coder:7b",
@@ -41,10 +43,15 @@ CREATE TABLE IF NOT EXISTS messages (
     model TEXT NOT NULL,
     sources TEXT NOT NULL DEFAULT '[]',
     cloud_safe INTEGER NOT NULL DEFAULT 0,
+    interrupted INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0,1)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, id);
 CREATE TABLE IF NOT EXISTS settings (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS schema_meta (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) WITHOUT ROWID;
@@ -75,17 +82,61 @@ CREATE TABLE IF NOT EXISTS chunks (
     content TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunks_by_document ON chunks(document_id, chunk_index);
-CREATE VIRTUAL TABLE IF NOT EXISTS chunk_search USING fts5(
-    name, content, content=chunks, content_rowid=id, tokenize='unicode61'
-);
-CREATE TRIGGER IF NOT EXISTS chunks_insert AFTER INSERT ON chunks BEGIN
-    INSERT INTO chunk_search(rowid, name, content) VALUES (new.id, new.name, new.content);
-END;
-CREATE TRIGGER IF NOT EXISTS chunks_delete AFTER DELETE ON chunks BEGIN
-    INSERT INTO chunk_search(chunk_search, rowid, name, content)
-    VALUES ('delete', old.id, old.name, old.content);
-END;
 """
+_CHUNK_FTS_TABLES = {"chunk_search": """CREATE VIRTUAL TABLE IF NOT EXISTS chunk_search USING fts5(
+    name, content, content=chunks, content_rowid=id, tokenize='unicode61')"""}
+_CHUNK_FTS_TRIGGERS = {
+    "chunks_insert": """CREATE TRIGGER IF NOT EXISTS chunks_insert AFTER INSERT ON chunks BEGIN
+        INSERT INTO chunk_search(rowid, name, content) VALUES (new.id, new.name, new.content);
+    END""",
+    "chunks_delete": """CREATE TRIGGER IF NOT EXISTS chunks_delete AFTER DELETE ON chunks BEGIN
+        INSERT INTO chunk_search(chunk_search,rowid,name,content) VALUES ('delete',old.id,old.name,old.content);
+    END""",
+    "chunks_update": """CREATE TRIGGER IF NOT EXISTS chunks_update AFTER UPDATE OF name, content ON chunks
+        WHEN old.name IS NOT new.name OR old.content IS NOT new.content BEGIN
+        INSERT INTO chunk_search(chunk_search,rowid,name,content) VALUES ('delete',old.id,old.name,old.content);
+        INSERT INTO chunk_search(rowid,name,content) VALUES (new.id,new.name,new.content);
+    END""",
+}
+_CHUNK_FTS_REBUILD = ("INSERT INTO chunk_search(chunk_search) VALUES ('rebuild')",)
+_HISTORY_FTS_TABLES = {
+    "threads_fts": """CREATE VIRTUAL TABLE IF NOT EXISTS threads_fts USING fts5(
+        title, content='', tokenize='trigram case_sensitive 1')""",
+    "messages_fts": """CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content, content='', tokenize='trigram case_sensitive 1')""",
+}
+_HISTORY_FTS_TRIGGERS = {
+    "threads_fts_insert": """CREATE TRIGGER IF NOT EXISTS threads_fts_insert AFTER INSERT ON threads BEGIN
+        INSERT INTO threads_fts(rowid,title) VALUES (new.id,casefold(new.title));
+    END""",
+    "threads_fts_delete": """CREATE TRIGGER IF NOT EXISTS threads_fts_delete AFTER DELETE ON threads BEGIN
+        INSERT INTO threads_fts(threads_fts,rowid,title) VALUES ('delete',old.id,casefold(old.title));
+    END""",
+    "threads_fts_update": """CREATE TRIGGER IF NOT EXISTS threads_fts_update AFTER UPDATE OF title ON threads
+        WHEN old.title IS NOT new.title BEGIN
+        INSERT INTO threads_fts(threads_fts,rowid,title) VALUES ('delete',old.id,casefold(old.title));
+        INSERT INTO threads_fts(rowid,title) VALUES (new.id,casefold(new.title));
+    END""",
+    "messages_fts_insert": """CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid,content) VALUES (new.id,casefold(new.content));
+    END""",
+    "messages_fts_delete": """CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts,rowid,content) VALUES ('delete',old.id,casefold(old.content));
+    END""",
+    "messages_fts_update": """CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content ON messages
+        WHEN old.content IS NOT new.content BEGIN
+        INSERT INTO messages_fts(messages_fts,rowid,content) VALUES ('delete',old.id,casefold(old.content));
+        INSERT INTO messages_fts(rowid,content) VALUES (new.id,casefold(new.content));
+    END""",
+}
+_HISTORY_FTS_REBUILD = (
+    "INSERT INTO threads_fts(threads_fts) VALUES ('delete-all')",
+    "INSERT INTO messages_fts(messages_fts) VALUES ('delete-all')",
+    "INSERT INTO threads_fts(rowid,title) SELECT id,casefold(title) FROM threads",
+    "INSERT INTO messages_fts(rowid,content) SELECT id,casefold(content) FROM messages",
+)
+_SCRUB_VERSION = 1
+_SCRUB_METADATA = "sensitive_scrub_version"
 _STOP_WORDS = frozenset(["a", "an", "and", "are", "can", "could", "do", "does", "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "me", "of", "on", "or", "our", "please", "should", "show", "tell", "than", "that", "the", "their", "them", "there", "these", "they", "this", "to", "up", "use", "was", "were", "what", "when", "where", "which", "who", "will", "with", "would", "you", "your"])
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}")
@@ -100,14 +151,88 @@ def open_database(path, *, check_same_thread=True):
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA secure_delete = ON")
+        conn.create_function("casefold", 1, _casefold, deterministic=True)
     except sqlite3.Error:
         conn.close()
         raise
     return conn
 
 
+def _casefold(value):
+    return value.casefold() if isinstance(value, str) else ""
+
+
+def _fts_available(conn, *, trigram=False):
+    statement = ("CREATE VIRTUAL TABLE temp.superai_fts_probe USING fts5(content, tokenize='trigram case_sensitive 1')"
+                 if trigram else "CREATE VIRTUAL TABLE temp.superai_fts_probe USING fts5(content)")
+    try:
+        conn.execute(statement)
+    except sqlite3.OperationalError as exc:
+        if "no such module" in str(exc) or "no such tokenizer" in str(exc):
+            return False
+        raise
+    conn.execute("DROP TABLE temp.superai_fts_probe")
+    return True
+
+
+def _run_statements(conn, statements):
+    for statement in statements:
+        conn.execute(statement)
+
+
+def _configure_index(conn, supported, tables, triggers, rebuild, *, rebuild_now=False):
+    if not supported:
+        # An older SQLite library may still open a DB containing FTS tables, but its triggers cannot update them.
+        for trigger in triggers:
+            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        return
+    existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type IN ('table','trigger')")}
+    _run_statements(conn, tables.values())
+    if rebuild_now or not existing.issuperset(tables.keys() | triggers.keys()):
+        _run_statements(conn, rebuild)
+    _run_statements(conn, triggers.values())
+
+
 def _thread_record(row):
     return dict(row, private_locked=bool(row["private_locked"]))
+
+
+def _read_sources(value):
+    try:
+        sources = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [source for source in sources if isinstance(source, dict)] if isinstance(sources, list) else []
+
+
+def _message_record(row):
+    return dict(row, sources=_read_sources(row["sources"]), interrupted=bool(row["interrupted"]))
+
+
+def _without_marks(text):
+    return "".join(character for character in normalize("NFD", text.casefold()) if category(character) != "Mn")
+
+
+def _rank_document_chunks(conn, thread_id, terms, bigrams, limit):
+    if not terms and not bigrams:
+        return []
+    terms = {_without_marks(term) for term in terms}
+    chunks = conn.execute("""SELECT documents.id AS document_id, documents.name, chunks.chunk_index, chunks.content
+            FROM chunks JOIN documents ON documents.id=chunks.document_id WHERE documents.thread_id=? ORDER BY chunks.id""",
+            (thread_id,))
+
+    def matching_chunks():
+        for row in chunks:
+            body = row["content"]
+            name = row["name"]
+            score = sum(token in body or token in name for token in bigrams)
+            if terms:
+                score += 2 * len(terms.intersection(_WORD.findall(_without_marks(body))))
+                score += len(terms.intersection(_WORD.findall(_without_marks(name))))
+            if score:
+                yield score, row
+
+    return [row for _, row in nlargest(limit, matching_chunks(), key=lambda match: match[0])]
 
 
 class Database:
@@ -119,10 +244,17 @@ class Database:
         self._redact = redact
         self._connection = open_database(path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
-        self._connection.create_function("casefold", 1, str.casefold, deterministic=True)
+        self._history_fts = self._chunk_fts = False
+        try:
+            self.ensure_schema()
+        except Exception:
+            self._connection.close()
+            raise
+
+    def ensure_schema(self):
+        """Migrate a newly opened or restored database and synchronize available search indexes."""
         with self._transaction() as conn:
-            conn.executescript(_SCHEMA)
-            conn.execute("BEGIN IMMEDIATE")
+            conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(threads)")}
             if "project_id" not in columns:
                 conn.execute("ALTER TABLE threads ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL")
@@ -136,7 +268,22 @@ class Database:
             message_columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
             if "cloud_safe" not in message_columns:
                 conn.execute("ALTER TABLE messages ADD COLUMN cloud_safe INTEGER NOT NULL DEFAULT 0")
+            if "interrupted" not in message_columns:
+                conn.execute("ALTER TABLE messages ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0,1))")
             conn.execute("CREATE INDEX IF NOT EXISTS threads_by_project ON threads(project_id)")
+            chunk_fts = _fts_available(conn)
+            history_fts = chunk_fts and _fts_available(conn, trigram=True)
+            _configure_index(conn, chunk_fts, _CHUNK_FTS_TABLES, _CHUNK_FTS_TRIGGERS, _CHUNK_FTS_REBUILD)
+            if not history_fts:
+                _configure_index(conn, False, _HISTORY_FTS_TABLES, _HISTORY_FTS_TRIGGERS, _HISTORY_FTS_REBUILD)
+            # Scrub legacy rows with the active secret filter before seeding new history indexes.
+            _, changed = self._scrub_rows(conn) if self._redact is not str else (False, False)
+            if history_fts:
+                _configure_index(conn, True, _HISTORY_FTS_TABLES, _HISTORY_FTS_TRIGGERS, _HISTORY_FTS_REBUILD,
+                                 rebuild_now=changed)
+            self._history_fts, self._chunk_fts = history_fts, chunk_fts
+        if changed:
+            self._checkpoint_scrub()
 
     @contextmanager
     def _transaction(self):
@@ -146,6 +293,12 @@ class Database:
     def close(self):
         with self._lock:
             self._connection.close()
+
+    @contextmanager
+    def backup_connection(self):
+        """Hold the app lock around SQLite Online Backup without starting a transaction."""
+        with self._lock:
+            yield self._connection
 
     def list_projects(self):
         with self._transaction() as conn:
@@ -180,15 +333,31 @@ class Database:
             return _thread_record(row.fetchone())
 
     def list_threads(self, query=""):
+        term = query.strip().casefold()
         with self._transaction() as conn:
-            rows = conn.execute(
-                """SELECT * FROM threads
-                   WHERE ? = '' OR instr(casefold(title), ?) > 0 OR EXISTS (
-                       SELECT 1 FROM messages WHERE thread_id = threads.id
-                       AND instr(casefold(content), ?) > 0
-                   ) ORDER BY updated_at DESC, id DESC""",
-                (query.strip().casefold(),) * 3,
-            )
+            if not term:
+                rows = conn.execute("SELECT * FROM threads ORDER BY updated_at DESC,id DESC")
+            elif self._history_fts and len(term) >= 3 and "\0" not in term:
+                literal = '"' + term.replace('"', '""') + '"'
+                rows = conn.execute("""SELECT * FROM threads WHERE id IN (
+                       SELECT rowid FROM threads_fts WHERE threads_fts MATCH ?
+                       UNION SELECT messages.thread_id FROM messages_fts
+                           JOIN messages ON messages.id=messages_fts.rowid WHERE messages_fts MATCH ?
+                    ) ORDER BY updated_at DESC,id DESC""", (literal, literal))
+            elif "\0" in term:
+                rows = conn.execute("""SELECT * FROM threads WHERE instr(casefold(title),?) > 0 OR EXISTS (
+                       SELECT 1 FROM messages WHERE thread_id=threads.id AND instr(casefold(content),?) > 0
+                    ) ORDER BY updated_at DESC,id DESC""", (term, term))
+            else:
+                pattern = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+                # LIKE stops at an embedded NUL, so only those legacy values use instr instead.
+                rows = conn.execute("""SELECT * FROM threads WHERE
+                       CASE WHEN instr(title,char(0))>0 THEN instr(casefold(title),?)>0
+                            ELSE casefold(title) LIKE ? ESCAPE '!' END OR EXISTS (
+                       SELECT 1 FROM messages WHERE thread_id=threads.id AND
+                           CASE WHEN instr(content,char(0))>0 THEN instr(casefold(content),?)>0
+                                ELSE casefold(content) LIKE ? ESCAPE '!' END
+                    ) ORDER BY updated_at DESC,id DESC""", (term, pattern, term, pattern))
             return [_thread_record(row) for row in rows]
 
     def get_thread(self, thread_id):
@@ -226,46 +395,105 @@ class Database:
     def list_messages(self, thread_id):
         with self._transaction() as conn:
             rows = conn.execute("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
-            return [dict(row, sources=json.loads(row["sources"])) for row in rows]
+            return [_message_record(row) for row in rows]
 
-    def add_message(self, thread_id, role, content, model="", sources=None, *, cloud_user_id=None):
+    def _redact_sources(self, sources):
+        return [{key: self._redact(value) if isinstance(value, str) else value for key, value in source.items()}
+                for source in sources]
+
+    def add_message(self, thread_id, role, content, model="", sources=None, *, cloud_user_id=None, interrupted=False):
+        if interrupted and role != "assistant":
+            raise ValueError("Only an assistant message can be interrupted.")
         content = self._redact(content)
-        sources = [{key: self._redact(value) if isinstance(value, str) else value for key, value in source.items()}
-                   for source in (sources or [])]
+        sources = self._redact_sources(sources or [])
+        cloud_safe = bool(cloud_user_id) and not interrupted
         with self._transaction() as conn:
             row = conn.execute(
-                """INSERT INTO messages(thread_id,role,content,model,sources,cloud_safe)
-                   VALUES (?,?,?,?,?,?) RETURNING *""",
-                (thread_id, role, content, self._redact(model), json.dumps(sources, ensure_ascii=False), bool(cloud_user_id)),
+                """INSERT INTO messages(thread_id,role,content,model,sources,cloud_safe,interrupted)
+                   VALUES (?,?,?,?,?,?,?) RETURNING *""",
+                (thread_id, role, content, self._redact(model), json.dumps(sources, ensure_ascii=False), cloud_safe, interrupted),
             ).fetchone()
             conn.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (row["created_at"], thread_id))
-            if cloud_user_id:
+            if cloud_safe:
                 conn.execute("UPDATE messages SET cloud_safe=1 WHERE id=? AND thread_id=? AND role='user'",
                              (cloud_user_id, thread_id))
-            return dict(row, sources=sources)
+            return _message_record(row)
 
-    def scrub_sensitive(self):
+    def get_interrupted_message(self, thread_id, message_id=None):
         with self._transaction() as conn:
-            for row in conn.execute("SELECT id,content,sources FROM messages"):
-                content = self._redact(row["content"])
-                sources = json.loads(row["sources"])
-                updated = [{key: self._redact(value) if isinstance(value, str) else value for key, value in source.items()}
-                           for source in sources]
-                if content != row["content"] or updated != sources:
-                    conn.execute("UPDATE messages SET content=?,sources=?,cloud_safe=0 WHERE id=?",
-                                 (content, json.dumps(updated, ensure_ascii=False), row["id"]))
-            for row in conn.execute("SELECT id,title FROM threads"):
-                title = self._redact(row["title"])
-                if title != row["title"]:
-                    conn.execute("UPDATE threads SET title=? WHERE id=?", (title, row["id"]))
-            for row in conn.execute("SELECT id,content FROM memory"):
-                content = self._redact(row["content"])
-                if content != row["content"]:
-                    conn.execute("UPDATE memory SET content=? WHERE id=?", (content, row["id"]))
-            for row in conn.execute("SELECT id,title,content FROM pins"):
-                title, content = self._redact(row["title"]), self._redact(row["content"])
-                if (title, content) != (row["title"], row["content"]):
-                    conn.execute("UPDATE pins SET title=?,content=? WHERE id=?", (title, content, row["id"]))
+            row = conn.execute("""SELECT * FROM messages
+                WHERE id=(SELECT max(id) FROM messages WHERE thread_id=?)
+                AND role='assistant' AND interrupted=1 AND (? IS NULL OR id=?)""",
+                (thread_id, message_id, message_id)).fetchone()
+            return _message_record(row) if row is not None else None
+
+    def update_interrupted_message(self, thread_id, message_id, content, *, expected_content, interrupted=False, model=None, sources=None):
+        if not content.startswith(expected_content):
+            raise ValueError("A continuation must preserve the interrupted response.")
+        encoded_sources = json.dumps(self._redact_sources(sources), ensure_ascii=False) if sources is not None else None
+        with self._transaction() as conn:
+            row = conn.execute("""UPDATE messages SET content=?,model=coalesce(?,model),sources=coalesce(?,sources),
+                    interrupted=?,cloud_safe=0 WHERE id=? AND thread_id=? AND role='assistant' AND interrupted=1
+                    AND content=? AND id=(SELECT max(id) FROM messages WHERE thread_id=?) RETURNING *""",
+                    (self._redact(content), self._redact(model) if model is not None else None,
+                     encoded_sources, interrupted, message_id, thread_id, expected_content, thread_id)).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE threads SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", (thread_id,))
+            return _message_record(row)
+
+    def _scrub_rows(self, conn, *, force=False):
+        row = conn.execute("SELECT value FROM schema_meta WHERE name=?", (_SCRUB_METADATA,)).fetchone()
+        try:
+            applied = int(row[0]) if row else 0
+        except (ValueError, TypeError):
+            applied = 0
+        if applied >= _SCRUB_VERSION and not force:
+            return False, False
+        changed = False
+        for row in conn.execute("SELECT id,content,model,sources FROM messages ORDER BY id"):
+            content, model = self._redact(row["content"]), self._redact(row["model"])
+            sources = json.dumps(self._redact_sources(_read_sources(row["sources"])), ensure_ascii=False)
+            if (content, model, sources) != (row["content"], row["model"], row["sources"]):
+                conn.execute("UPDATE messages SET content=?,model=?,sources=?,cloud_safe=0 WHERE id=?",
+                             (content, model, sources, row["id"]))
+                changed = True
+        for row in conn.execute("SELECT id,title FROM threads ORDER BY id"):
+            title = self._redact(row["title"])
+            if title != row["title"]:
+                conn.execute("UPDATE threads SET title=? WHERE id=?", (title, row["id"]))
+                changed = True
+        for row in conn.execute("SELECT id,content FROM memory ORDER BY id"):
+            content = self._redact(row["content"])
+            if content != row["content"]:
+                conn.execute("UPDATE memory SET content=? WHERE id=?", (content, row["id"]))
+                changed = True
+        for row in conn.execute("SELECT id,title,content FROM pins ORDER BY id"):
+            title, content = self._redact(row["title"]), self._redact(row["content"])
+            if (title, content) != (row["title"], row["content"]):
+                conn.execute("UPDATE pins SET title=?,content=? WHERE id=?", (title, content, row["id"]))
+                changed = True
+        conn.execute("""INSERT INTO schema_meta(name,value) VALUES (?,?)
+                     ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                     (_SCRUB_METADATA, str(max(applied, _SCRUB_VERSION))))
+        return True, changed
+
+    def _checkpoint_scrub(self):
+        with self._lock:
+            self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+
+    def scrub_sensitive(self, *, force=False):
+        """Apply a new scrub version once, or rescan after credential changes."""
+        if self._redact is str:
+            return False
+        with self._transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            scanned, changed = self._scrub_rows(conn, force=force)
+            if changed and self._history_fts:
+                _run_statements(conn, _HISTORY_FTS_REBUILD)
+        if changed:
+            self._checkpoint_scrub()
+        return scanned
 
     def get_settings(self):
         with self._transaction() as conn:
@@ -362,22 +590,10 @@ class Database:
                    WHERE chunk_search MATCH ? AND documents.thread_id = ?
                    ORDER BY bm25(chunk_search, 0.6, 1.0), chunks.id LIMIT ?""",
                 (pattern, thread_id, limit),
-            ).fetchall() if pattern else []
-            if not rows and (cjk := _CJK.search(query)):
+            ).fetchall() if pattern and self._chunk_fts else []
+            if not rows:
                 # Unicode word boundaries do not segment unspaced East Asian prose.
-                phrase = cjk.group(0)
+                phrase = match.group(0) if (match := _CJK.search(query)) else ""
                 bigrams = list(dict.fromkeys(phrase[i:i+2] for i in range(len(phrase)-1)))[:24]
-                ranked = []
-                chunks = conn.execute(
-                    """SELECT documents.id AS document_id, documents.name, chunks.chunk_index, chunks.content
-                       FROM chunks JOIN documents ON documents.id = chunks.document_id
-                       WHERE documents.thread_id = ?""",
-                    (thread_id,),
-                )
-                for row in chunks:
-                    hits = sum(token in row["content"] for token in bigrams)
-                    if hits:
-                        ranked.append((hits, row))
-                ranked.sort(key=lambda hit: hit[0], reverse=True)
-                rows = [row for _, row in ranked[:limit]]
+                rows = _rank_document_chunks(conn, thread_id, terms if not self._chunk_fts else (), bigrams, limit)
             return [dict(row, title=row["name"]) for row in rows]

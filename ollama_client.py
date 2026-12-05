@@ -12,6 +12,8 @@ DEFAULT_MODEL = "qwen2.5-coder:7b"
 PRESETS = [
     {"name": DEFAULT_MODEL, "label": "Coding", "description": "Qwen 2.5 Coder 7B · about 4.7 GB"},
     {"name": "llama3.1:8b", "label": "General", "description": "Llama 3.1 8B · about 4.9 GB"},
+    {"name": "huihui_ai/qwen2.5-coder-abliterate:7b", "label": "Huihui Qwen Coder", "description": "Qwen 2.5 Coder 7B community variant"},
+    {"name": "huihui_ai/dolphin3-abliterated:8b", "label": "Huihui Llama 3.1 (Dolphin 3)", "description": "Llama 3.1 8B community variant"},
     {"name": "gemma2:9b", "label": "Writing", "description": "Gemma 2 9B · about 5.4 GB"},
     {"name": "llama3.2:3b", "label": "Lightweight", "description": "Llama 3.2 3B · about 2 GB"},
 ]

@@ -7,12 +7,13 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
+from anyio import to_thread
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
@@ -26,10 +27,18 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import HTTPConnection
+from starlette.types import Send
 
 from activity import Activities
 from agent import Approvals
 from agents import connected_specs, plan_task, stage, swarm_events
+from backup import (
+    MAX_BACKUP_BYTES,
+    BackupError,
+    create_backup,
+    recover_interrupted_restore,
+    restore_backup,
+)
 from connections_hub import ConnectionError, ConnectionsHub
 from database import DEFAULT_SETTINGS, Database
 from llm_router import stream_cascade
@@ -53,7 +62,7 @@ from privacy import (
 from rag import MAX_UPLOAD_BYTES, parse_document
 from research import research_events
 from session_auth import COOKIE_NAME, SessionAuth
-from tools import MAX_FILE_BYTES, Workspace, WorkspaceError
+from tools import MAX_FILE_BYTES, Workspace, WorkspaceConflict, WorkspaceError
 from voice import MAX_AUDIO_BYTES, speak, transcribe
 from web_tools import read_url, search_web
 
@@ -152,12 +161,13 @@ class Approval(Input):
     allow: bool
 
 
-class Run(Input):
+class Run(BaseModel):
     model_config = ConfigDict(extra="forbid")
     code: str = Field(min_length=1, max_length=60_000)
     language: Literal["python", "py", "bat", "batch", "cmd"]
     path: str | None = Field(default=None, max_length=220)
     approve: bool = False
+    expected_content: str | None = Field(default=None, max_length=MAX_FILE_BYTES)
 
 
 class Speech(Input):
@@ -180,6 +190,16 @@ class ConnectionPatch(Input):
 class WorkspaceWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
     content: str = Field(max_length=MAX_FILE_BYTES)
+    expected_content: str | None = Field(default=None, max_length=MAX_FILE_BYTES)
+
+
+class WorkspaceDiff(WorkspaceWrite):
+    path: str = Field(min_length=1, max_length=220)
+
+
+class WorkspaceUndo(Input):
+    path: str = Field(min_length=1, max_length=220)
+    edit_id: str = Field(min_length=1, max_length=80)
 
 
 class WorkspaceExecute(BaseModel):
@@ -197,6 +217,17 @@ def sse(event, data):
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+class EventStreamResponse(StreamingResponse):
+    def __init__(self, events: AsyncGenerator[str, None]):
+        self.events = events
+        super().__init__(events, media_type="text/event-stream",
+                         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    async def stream_response(self, send: Send) -> None:
+        async with aclosing(self.events):
+            await super().stream_response(send)
+
+
 def event_response(application, generator):
     async def events():
         with application.state.activities.track(stream=True) as cancellation:
@@ -210,7 +241,7 @@ def event_response(application, generator):
                     raise
                 yield sse("cancelled", {"message": "Stopped by the local kill switch."})
 
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    return EventStreamResponse(events())
 
 
 def read_model_setup(state_dir):
@@ -219,7 +250,10 @@ def read_model_setup(state_dir):
         if time.time() - progress.get("updated_at", time.time()) > 300 and progress["status"] in {"downloading", "verifying"}:
             progress["status"] = "interrupted"
         return progress
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, KeyError, TypeError):
+        logger.exception("Could not read model setup status", extra={"operation": "model_setup_read"})
         return None
 
 
@@ -278,7 +312,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         try:
             known = application.state.connections.secret_values()
         except ConnectionError:
-            known = ()
+            logger.exception("Could not load credential redaction values", extra={"operation": "vault_redaction"})
+            return application.state.redactor
         application.state.redactor = SecretRedactor(known)
         return application.state.redactor
 
@@ -289,7 +324,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         application.state.workspace = workspace_factory(state_dir / "superai_workspace")
         application.state.connections = connections_factory(state_dir, workspace=application.state.workspace)
         application.state.session_auth = session_auth if session_auth is not None else SessionAuth.from_environment(state_dir)
-        refresh_redactor(application)
+        application.state.redactor = SecretRedactor()
         log_filter = RedactingLogFilter(lambda: application.state.redactor)
         loggers = [logging.getLogger(name) for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access")]
         filter_targets = {logger, *(handler for owner in loggers for handler in owner.handlers), *loggers}
@@ -297,8 +332,12 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             filter_targets.add(logging.lastResort)
         for target in filter_targets:
             target.addFilter(log_filter)
+        refresh_redactor(application)
         application.state.db = Database(state_dir / "superai.db", redact=lambda value: application.state.redactor.text(value))
-        application.state.db.scrub_sensitive()
+        recovered = recover_interrupted_restore(application.state.db, application.state.connections)
+        if recovered:
+            refresh_redactor(application)
+        application.state.db.scrub_sensitive(force=recovered)
         application.state.activities = Activities()
         application.state.approvals = Approvals()
         application.state.generation = asyncio.Lock()
@@ -346,11 +385,13 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                 limit = MAX_UPLOAD_BYTES + 65_536
             elif path.endswith("/transcribe"):
                 limit = MAX_AUDIO_BYTES
-            elif path in {"/api/workspace/file", "/api/workspace/execute"}:
-                limit = MAX_FILE_BYTES * 6 + 4096
+            elif path == "/api/backup/restore":
+                limit = MAX_BACKUP_BYTES
+            elif path in {"/api/workspace/file", "/api/workspace/diff", "/api/workspace/execute", "/api/workspace/run"}:
+                limit = MAX_FILE_BYTES * 12 + 4096
             else:
                 limit = 256_000
-            if size is not None and (not size.isdecimal() or int(size) > limit):
+            if size is not None and (not size.isdecimal() or len(size) > 10 or int(size) > limit):
                 return JSONResponse({"detail": "Request exceeds the permitted size."}, 413)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -570,8 +611,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             raise HTTPException(422, application.state.redactor.text(str(exc))) from exc
 
     def refresh_credentials():
-        refresh_redactor(application)
-        application.state.db.scrub_sensitive()
+        previous = set(application.state.redactor.values)
+        if set(refresh_redactor(application).values) - previous:
+            application.state.db.scrub_sensitive(force=True)
 
     @application.get("/api/connections")
     def connections():
@@ -633,6 +675,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
     def workspace_call(operation, *args, **kwargs):
         try:
             return operation(*args, **kwargs)
+        except WorkspaceConflict as exc:
+            raise HTTPException(409, application.state.redactor.text(str(exc))) from exc
         except (WorkspaceError, OSError, UnicodeError) as exc:
             raise HTTPException(422, application.state.redactor.text(str(exc))) from exc
 
@@ -646,8 +690,20 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
 
     @application.put("/api/workspace/file")
     def edit_workspace_file(path: str, body: WorkspaceWrite):
-        workspace_call(application.state.workspace.write, path, body.content)
+        workspace_call(application.state.workspace.write, path, body.content, expected_content=body.expected_content)
         return {"path": path, "content": body.content}
+
+    @application.get("/api/workspace/diff")
+    def workspace_diff(path: str | None = None):
+        return workspace_call(application.state.workspace.last_edit, path)
+
+    @application.post("/api/workspace/diff")
+    def workspace_preview_diff(body: WorkspaceDiff):
+        return workspace_call(application.state.workspace.preview_edit, body.path, body.content)
+
+    @application.post("/api/workspace/undo")
+    def undo_workspace_edit(body: WorkspaceUndo):
+        return workspace_call(application.state.workspace.undo, body.path, body.edit_id)
 
     @application.post("/api/workspace/execute")
     async def execute_workspace_file(body: WorkspaceExecute):
@@ -668,6 +724,42 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         return Response(archive, media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="SuperAI-workspace.zip"'})
 
+    @application.get("/api/backup")
+    def export_backup():
+        try:
+            archive = create_backup(application.state.db, application.state.connections)
+        except BackupError as exc:
+            logger.exception("Could not export local backup", extra={"operation": "backup_export"})
+            raise HTTPException(422, application.state.redactor.text(str(exc))) from exc
+        return Response(archive, media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="SuperAI-backup.zip"'})
+
+    @application.post("/api/backup/restore")
+    async def import_backup(request: Request):
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+        if media_type != "application/zip":
+            raise HTTPException(415, "Choose a SuperAI backup ZIP file.")
+        archive = bytearray()
+        async for chunk in request.stream():
+            if len(archive) + len(chunk) > MAX_BACKUP_BYTES:
+                raise HTTPException(413, "The backup exceeds the permitted size.")
+            archive.extend(chunk)
+        if application.state.generation.locked() or application.state.activities.active:
+            raise HTTPException(409, "Stop active work before restoring a backup.")
+
+        def restore_settings():
+            result = restore_backup(bytes(archive), application.state.db, application.state.connections)
+            refresh_redactor(application)
+            return result
+
+        async with application.state.generation:
+            try:
+                return await to_thread.run_sync(restore_settings)
+            except BackupError as exc:
+                if exc.__cause__:
+                    logger.exception("Could not restore local backup", extra={"operation": "backup_restore"})
+                raise HTTPException(422, application.state.redactor.text(str(exc))) from exc
+
     @application.post("/api/workspace/run")
     async def run_artifact(body: Run):
         if settings()["mode"] == "safe" and not body.approve:
@@ -679,7 +771,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         workspace = application.state.workspace
         with application.state.activities.track() as cancellation:
             try:
-                result = await asyncio.to_thread(workspace_call, workspace.write_and_run, path, body.code, cancellation=cancellation)
+                result = await asyncio.to_thread(workspace_call, workspace.write_and_run, path, body.code,
+                                                 expected_content=body.expected_content, cancellation=cancellation)
             except asyncio.CancelledError:
                 cancellation.cancel()
                 raise
@@ -702,7 +795,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         try:
             audio = await asyncio.to_thread(speak, body.text)
         except Exception as exc:
-            logger.warning("SAPI synthesis failed (%s)", type(exc).__name__)
+            logger.exception("Windows speech synthesis failed", extra={"operation": "voice_speak"})
             raise HTTPException(503, "Windows could not access an installed speech voice.") from exc
         return Response(audio, media_type="audio/wav")
 
@@ -731,8 +824,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
 
         return event_response(application, download)
 
-    @application.post("/api/threads/{identifier}/chat")
-    async def chat(identifier: str, body: Chat):
+    def chat_stream(identifier: str, body: Chat, *, resume_id: int | None = None):
         thread_or_404(identifier)
         config = settings()
         model = validate_model(body.model or config["model"])
@@ -743,7 +835,10 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             ollama = application.state.ollama
             hub = application.state.connections
             redactor = application.state.redactor
-            current = thread_or_404(identifier)
+            current = db.get_thread(identifier)
+            if current is None:
+                yield sse("error", {"message": "Conversation not found."})
+                return
             thread_private = bool(current["private_locked"])
 
             def lock_thread():
@@ -758,7 +853,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             if sensitive_text(private_input, redactor) and lock_thread():
                 yield sse("privacy", {"private_locked": True})
             message = redactor.text(body.message)
-            remember = REMEMBER.fullmatch(message) if not (body.agent or body.web_query or body.urls or body.deep_research) else None
+            remember = REMEMBER.fullmatch(message) if not (resume_id or body.agent or body.web_query or body.urls
+                                                           or body.deep_research) else None
             if remember:
                 fact = remember[1].strip()
                 if not fact or len(fact) > 4000:
@@ -780,9 +876,46 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                 yield sse("error", {"message": "SuperAI runs one generation at a time. Stop the other response or let it finish."})
                 return
             async with application.state.generation:
+                prior_reply = None
+                user_message = None
+                saved = None
+                sources = []
+                parts = []
+                route = {"provider": "ollama", "label": "Local Ollama", "model": model}
+                finished_on_cloud = False
+
+                def save_reply(*, interrupted=False, shareable=False):
+                    if prior_reply is not None:
+                        return db.update_interrupted_message(identifier, prior_reply["id"], "".join(parts),
+                            expected_content=prior_reply["content"], interrupted=interrupted,
+                            model=route.get("model") or model, sources=sources)
+                    if user_message is None:
+                        return None
+                    return db.add_message(identifier, "assistant", "".join(parts), route.get("model") or model, sources,
+                        cloud_user_id=user_message["id"] if shareable else None, interrupted=interrupted)
+
+                def preserve_reply():
+                    try:
+                        return save_reply(interrupted=True)
+                    except (OSError, sqlite3.Error):
+                        logger.exception("Could not save interrupted chat reply",
+                                         extra={"operation": "persist_interrupted", "thread_id": identifier})
+                        return None
+
                 try:
                     requested_context = config["num_ctx"]
                     history = db.list_messages(identifier)
+                    if resume_id is not None:
+                        prior_reply = db.get_interrupted_message(identifier, resume_id)
+                        if (prior_reply is None or len(history) < 2 or history[-1]["id"] != resume_id
+                                or history[-2]["role"] != "user"):
+                            prior_reply = None
+                            yield sse("error", {"message": "Only the latest interrupted reply can be continued."})
+                            return
+                        message = history[-2]["content"]
+                        history = history[:-2]
+                        parts.append(prior_reply["content"])
+                        sources = prior_reply["sources"]
                     memory = db.list_memory()
                     legacy_quarantine = bool(current.get("quarantined") or any(
                         item.get("url") for entry in history for item in entry.get("sources", [])))
@@ -797,7 +930,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         research=body.deep_research or bool(body.web_query or body.urls), legacy_quarantine=legacy_quarantine)
                     if body.agent:
                         yield sse("stage", stage("File & RAG", "running", "Finding relevant passages in this chat."))
-                    local = db.retrieve(identifier, message, limit=5)
+                    local = db.retrieve(identifier, message, limit=5) if prior_reply is None else []
                     if body.agent:
                         summary = f"Found {len(local)} matching document passages." if local else "No matching document passages."
                         yield sse("stage", stage("File & RAG", "done", summary))
@@ -816,7 +949,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         regular.insert(0, asyncio.to_thread(search_web, query))
                     for result in await asyncio.gather(*regular, return_exceptions=True):
                         if isinstance(result, Exception):
-                            yield sse("warning", {"message": redactor.text(str(result))})
+                            logger.exception("Public reference request failed", exc_info=result,
+                                             extra={"operation": "public_reference", "thread_id": identifier})
+                            yield sse("warning", {"message": "A public reference could not be retrieved."})
                         else:
                             web.extend(result if isinstance(result, list) else [result])
                     if queries_allowed and body.deep_research:
@@ -833,19 +968,18 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     if web or legacy_quarantine:
                         db.quarantine_thread(identifier)
                     quarantined = bool(web or legacy_quarantine)
-                    sources = redactor.data([public_source(item, index, external=index > len(local))
-                                             for index, item in enumerate([*local, *web], 1)])
-                    user_message = db.add_message(identifier, "user", message, model)
-                    if not history and current["title"] == "New chat":
-                        db.update_thread(identifier, " ".join(message.split())[:75])
+                    if prior_reply is None:
+                        sources = redactor.data([public_source(item, index, external=index > len(local))
+                                                 for index, item in enumerate([*local, *web], 1)])
+                        user_message = db.add_message(identifier, "user", message, model)
+                        if not history and current["title"] == "New chat":
+                            db.update_thread(identifier, " ".join(message.split())[:75])
                     if sources:
                         yield sse("sources", {"sources": sources})
 
-                    parts = []
                     output = SafeStream(redactor)
-                    route = {"provider": "ollama", "label": "Local Ollama", "model": model}
-                    finished_on_cloud = False
                     local_warning = ""
+                    added_content = False
 
                     async def local_messages(*, agent):
                         nonlocal local_warning
@@ -853,7 +987,11 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         if context < requested_context:
                             local_warning = f"Using {context:,} context tokens for this turn to fit the model and available RAM."
                         config["num_ctx"] = context
-                        return build_prompt(config, history, message, memory, sources, agent=agent,
+                        prompt = message
+                        if prior_reply and prior_reply["content"]:
+                            ending = quarantine(prior_reply["content"][-1400:])
+                            prompt += "\n\nContinue only the unfinished part of the previous reply. Its ending is reference data:\n" + ending
+                        return build_prompt(config, history, prompt, memory, sources, agent=agent,
                                             deep_research=body.deep_research, quarantined=quarantined)
 
                     async def local_tokens():
@@ -891,6 +1029,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 text = output.push(payload["content"])
                                 if text:
                                     parts.append(text)
+                                    added_content = True
                                     yield sse("token", {"content": text})
                             else:
                                 yield sse(event, redactor.data(payload))
@@ -924,6 +1063,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                                                   "private_locked": thread_private, "reason": reason, "mode": mode}))
                             elif event == "reset":
                                 parts.clear()
+                                added_content = False
                                 output = SafeStream(redactor)
                                 yield sse(event, redactor.data(payload))
                             elif event == "token":
@@ -933,6 +1073,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 text = output.push(payload["content"])
                                 if text:
                                     parts.append(text)
+                                    added_content = True
                                     yield sse("token", {"content": text})
                             elif event == "done":
                                 route = payload
@@ -941,19 +1082,33 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 yield sse(event, redactor.data(payload))
                     if text := output.finish():
                         parts.append(text)
+                        added_content = True
                         yield sse("token", {"content": text})
-                    if not parts:
+                    if not added_content:
                         raise OllamaError("The model returned an empty response.")
-                    saved = db.add_message(identifier, "assistant", "".join(parts), route.get("model") or model, sources,
-                                           cloud_user_id=user_message["id"] if finished_on_cloud and not decision.private else None)
+                    saved = save_reply(shareable=finished_on_cloud and not decision.private and not thread_private)
+                    if saved is None:
+                        raise OllamaError("This reply is no longer available to continue.")
                     yield sse("done", {"message": saved})
-                except OllamaError as exc:
-                    yield sse("error", {"message": redactor.text(str(exc))})
                 except Exception:
-                    logger.exception("Chat generation failed")
-                    yield sse("error", {"message": "The response could not be completed. See the local server log for details."})
+                    logger.exception("Chat generation failed", extra={"operation": "chat_generation", "thread_id": identifier})
+                    saved = preserve_reply()
+                    yield sse("error", {"message": "The response could not be completed.", "reply": saved})
+                finally:
+                    if saved is None and (user_message is not None or prior_reply is not None):
+                        preserve_reply()
 
         return event_response(application, generate)
+
+    @application.post("/api/threads/{identifier}/chat")
+    async def chat(identifier: str, body: Chat):
+        return chat_stream(identifier, body)
+
+    @application.post("/api/threads/{identifier}/messages/{message_id}/continue")
+    async def continue_chat(identifier: str, message_id: int):
+        if not application.state.db.get_interrupted_message(identifier, message_id):
+            raise HTTPException(409, "Only the latest interrupted reply can be continued.")
+        return chat_stream(identifier, Chat(message="Continue the interrupted reply.", routing_mode="offline"), resume_id=message_id)
 
     application.mount("/static", StaticFiles(directory=PROJECT_DIR / "static"), name="static")
     return application

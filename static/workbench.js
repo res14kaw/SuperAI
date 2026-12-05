@@ -8,6 +8,13 @@ function fileRoute(path) {
   return `/workspace/file?path=${encodeURIComponent(path)}`;
 }
 
+function workspaceArtifact(path, code, runnable) {
+  const normalized = path.replaceAll('\\', '/');
+  const extension = effectiveExtension(normalized);
+  return { key: `workspace:${normalized}`, path: normalized, name: normalized.split('/').at(-1),
+    label: languageLabels[extension] || 'Text file', extension, code, runnable: runnable ?? ['py', 'bat'].includes(extension) };
+}
+
 function effectiveExtension(path) {
   const suffix = path.split('.').at(-1).toLowerCase();
   return extensionAliases[suffix] || suffix;
@@ -28,8 +35,12 @@ export function createWorkbench(deps) {
   let pendingFiles;
   let fileError = '';
   let busy = false;
+  let saving = false;
   let terminal = '';
   let currentFile = null;
+  let lastFileRequest = 0;
+  let reviewedEdit = null;
+  let wholeWorkspaceDiff = false;
   const drafts = new Map();
 
   function currentArtifact() {
@@ -37,7 +48,7 @@ export function createWorkbench(deps) {
     const item = currentFile?.key === selected ? currentFile : artifacts.find(({ key }) => key === selected) || artifacts.at(-1);
     if (!item) return null;
     const revised = drafts.get(item.key);
-    return { ...item, code: revised ?? item.code, dirty: revised != null && revised !== item.code };
+    return { ...item, code: revised ?? item.code, baseCode: item.code, dirty: revised != null && revised !== item.code };
   }
 
   function selectTab(next, execute = false, approvedPreview) {
@@ -68,6 +79,8 @@ export function createWorkbench(deps) {
     tab = 'preview';
     currentFile = null;
     terminal = '';
+    reviewedEdit = null;
+    ++lastFileRequest;
     drafts.clear();
     setOpen(false);
   }
@@ -77,21 +90,114 @@ export function createWorkbench(deps) {
     editor.setAttribute('aria-label', `Edit ${artifact.name}`);
     editor.setAttribute('autocomplete', 'off');
     editor.setAttribute('autocapitalize', 'off');
-    editor.addEventListener('input', () => drafts.set(artifact.key, editor.value));
+    editor.addEventListener('input', () => {
+      if (editor.value === artifact.baseCode) drafts.delete(artifact.key);
+      else drafts.set(artifact.key, editor.value);
+    });
     target.replaceChildren(editor);
   }
 
   async function readFile(file) {
     const payload = await api(fileRoute(file.path));
-    const extension = effectiveExtension(file.path);
-    return { key: `workspace:${file.path}`, path: file.path, name: file.path.split(/[\\/]/).at(-1), label: languageLabels[extension] || 'Text file', extension, code: payload.content, runnable: file.runnable };
+    return workspaceArtifact(file.path, payload.content, file.runnable);
   }
 
   async function openFile(file) {
     if (!file.text) return;
-    currentFile = await readFile(file);
+    const request = ++lastFileRequest;
+    const view = renderSerial;
+    const loaded = await readFile(file);
+    if (!open || tab !== 'files' || request !== lastFileRequest || view !== renderSerial) return;
+    currentFile = loaded;
     selected = currentFile.key;
     selectTab('source');
+  }
+
+  function renderDiffLines(diff) {
+    const body = byId('workspace-diff-code');
+    const lines = diff.split(/\r?\n/);
+    if (lines.at(-1) === '') lines.pop();
+    body.replaceChildren(...lines.map((line, index) => {
+      let className = 'diff-context';
+      if (index < 2 || line.startsWith('@@')) className = 'diff-header';
+      else if (line.startsWith('+')) className = 'diff-added';
+      else if (line.startsWith('-')) className = 'diff-removed';
+      return element('span', { className, textContent: `${line}\n` });
+    }));
+    body.hidden = !lines.length;
+  }
+
+  async function renderDiff(artifact, serial) {
+    const summary = byId('workspace-diff-summary');
+    const switchScope = byId('workspace-diff-scope');
+    const undo = byId('workspace-undo');
+    const file = wholeWorkspaceDiff ? null : artifact?.path;
+    const draft = file && artifact.dirty;
+    reviewedEdit = null;
+    undo.disabled = true;
+    renderDiffLines('');
+    switchScope.hidden = !artifact?.path;
+    switchScope.textContent = wholeWorkspaceDiff ? 'Selected file' : 'Latest workspace edit';
+    summary.textContent = 'Loading changes…';
+    try {
+      const result = draft
+        ? await api('/workspace/diff', { method: 'POST', body: { path: file, content: artifact.code } })
+        : await api(`/workspace/diff${file ? `?path=${encodeURIComponent(file)}` : ''}`);
+      if (serial !== renderSerial) return;
+      if (!result) {
+        summary.textContent = file ? `No saved edit to review for ${file}.` : 'No workspace edit to review.';
+        return;
+      }
+      const operation = { create: 'Created', write: 'Edited', delete: 'Deleted' }[result.operation] || 'Saved edit';
+      const title = draft ? `Unsaved changes · ${file}` : `${operation} · ${result.path}`;
+      const difference = result.limited ? 'The change is too large or includes binary data.' : !result.diff ? 'There are no text differences.' : '';
+      const pendingDraft = !draft && drafts.has(`workspace:${result.path}`);
+      const unavailable = pendingDraft ? 'Save the draft before undoing this file.' : result.reason;
+      summary.textContent = [title, difference, unavailable].filter(Boolean).join(' · ');
+      renderDiffLines(result.diff || '');
+      if (!draft && result.can_undo && !pendingDraft) {
+        reviewedEdit = result;
+        undo.disabled = false;
+      }
+    } catch (error) {
+      if (serial === renderSerial) summary.textContent = error.message;
+    }
+  }
+
+  function undoEdit() {
+    const edit = reviewedEdit;
+    if (!edit || tab !== 'diff') return;
+    const request = renderSerial;
+    const question = edit.operation === 'create'
+      ? `Remove “${edit.path}”, which was created by the last edit?`
+      : `Restore “${edit.path}” to its contents before the last edit?`;
+    const confirm = button('Undo edit', 'button danger');
+    confirm.addEventListener('click', async () => {
+      confirm.disabled = true;
+      byId('dialog').close();
+      byId('workspace-undo').disabled = true;
+      try {
+        const result = await api('/workspace/undo', { method: 'POST', body: { path: edit.path, edit_id: edit.edit_id } });
+        filesLoaded = false;
+        notice(`Undid the last edit to ${result.path}.`);
+        if (request !== renderSerial) return;
+        if (result.exists && typeof result.content === 'string') {
+          currentFile = workspaceArtifact(result.path, result.content);
+          selected = currentFile.key;
+          selectTab('source');
+        } else {
+          if (currentFile?.path === result.path) {
+            selected = '';
+            currentFile = null;
+          }
+          selectTab('files');
+        }
+      } catch (error) {
+        report(error);
+        if (request === renderSerial) render();
+      }
+    });
+    openDialog('Undo last edit', [element('p', { textContent: question }), confirm]);
   }
 
   async function withLinkedAssets(artifact) {
@@ -136,6 +242,7 @@ export function createWorkbench(deps) {
     byId('workspace-empty').hidden = !artifactTab || Boolean(artifact);
     byId('workbench-terminal').hidden = tab !== 'terminal';
     byId('workbench-files').hidden = tab !== 'files';
+    byId('workbench-diff').hidden = tab !== 'diff';
     const target = byId('artifact-view');
     target.hidden = !displayable;
     clearArtifactPreview(target);
@@ -145,12 +252,14 @@ export function createWorkbench(deps) {
       if (!filesLoaded && !fileError) refreshFiles();
     }
     if (tab === 'terminal') byId('run-output').textContent = terminal || 'Workspace command output appears here.';
+    if (tab === 'diff') renderDiff(artifact, serial);
     if (!displayable) return;
     selected = artifact.key;
     const select = byId('artifact-select');
     const choices = currentFile ? [...getArtifacts(), currentFile] : getArtifacts();
     select.replaceChildren(...choices.map(({ name, label, key }) => new Option(`${name} · ${label}`, key)));
     select.value = artifact.key;
+    byId('artifact-save').disabled = saving;
     byId('artifact-run').disabled = busy || !browserKinds.has(artifact.extension) && !artifact.runnable && !['py', 'bat'].includes(artifact.extension);
     if (tab === 'source') {
       renderEditor(target, artifact);
@@ -230,11 +339,14 @@ export function createWorkbench(deps) {
       const existing = artifact.path && !artifact.dirty;
       const body = existing ? { path: artifact.path, approve, expected_content: artifact.code } : {
         code: artifact.code, language: artifact.extension === 'py' ? 'python' : 'batch', approve,
-        ...(artifact.path ? { path: artifact.path } : {})
+        ...(artifact.path ? { path: artifact.path, expected_content: artifact.baseCode } : {})
       };
       const result = await api(existing ? '/workspace/execute' : '/workspace/run', { method: 'POST', body });
       pushOutput(result.path || artifact.name, outputFor(result.result || result) || 'Finished.');
-      if (currentFile?.key === artifact.key && artifact.dirty) currentFile = { ...currentFile, code: artifact.code };
+      if (currentFile?.key === artifact.key && artifact.dirty && !result.cancelled) {
+        currentFile = { ...currentFile, code: artifact.code };
+        if (drafts.get(artifact.key) === artifact.code) drafts.delete(artifact.key);
+      }
       filesLoaded = false;
     } catch (error) {
       pushOutput('Run failed', error.message);
@@ -267,20 +379,35 @@ export function createWorkbench(deps) {
   }
 
   async function saveFile(artifact, path) {
-    const result = await api(fileRoute(path), { method: 'PUT', body: { content: artifact.code } });
-    const saved = result?.path || path;
-    const extension = effectiveExtension(saved);
-    currentFile = { ...artifact, key: `workspace:${saved}`, path: saved, name: saved.split(/[\\/]/).at(-1), extension, label: languageLabels[extension] || 'Text file', runnable: ['py', 'bat'].includes(extension), dirty: false };
-    drafts.delete(artifact.key);
-    selected = currentFile.key;
-    filesLoaded = false;
-    notice(`Saved ${saved}.`);
-    selectTab('source');
+    const view = renderSerial;
+    saving = true;
+    byId('artifact-save').disabled = true;
+    try {
+      const body = { content: artifact.code, ...(artifact.path ? { expected_content: artifact.baseCode } : {}) };
+      const result = await api(fileRoute(path), { method: 'PUT', body });
+      const saved = result?.path || path;
+      const pendingDraft = drafts.get(artifact.key);
+      if (pendingDraft === artifact.code) drafts.delete(artifact.key);
+      filesLoaded = false;
+      notice(`Saved ${saved}.`);
+      if (selected !== artifact.key) return;
+      currentFile = workspaceArtifact(saved, artifact.code);
+      if (pendingDraft != null && pendingDraft !== artifact.code) {
+        drafts.delete(artifact.key);
+        drafts.set(currentFile.key, pendingDraft);
+      }
+      selected = currentFile.key;
+      if (view === renderSerial) selectTab('source');
+      else render();
+    } finally {
+      saving = false;
+      byId('artifact-save').disabled = false;
+    }
   }
 
   function saveArtifact() {
     const artifact = currentArtifact();
-    if (!artifact) return;
+    if (!artifact || saving) return;
     if (artifact.path) {
       saveFile(artifact, artifact.path).catch(report);
       return;
@@ -329,7 +456,15 @@ export function createWorkbench(deps) {
       selected = event.target.value;
       render();
     });
-    for (const toggle of document.querySelectorAll('[data-workbench-tab]')) toggle.addEventListener('click', () => selectTab(toggle.dataset.workbenchTab));
+    for (const toggle of document.querySelectorAll('[data-workbench-tab]')) toggle.addEventListener('click', () => {
+      wholeWorkspaceDiff = false;
+      selectTab(toggle.dataset.workbenchTab);
+    });
+    byId('workspace-diff-scope').addEventListener('click', () => {
+      wholeWorkspaceDiff = !wholeWorkspaceDiff;
+      render();
+    });
+    byId('workspace-undo').addEventListener('click', undoEdit);
     byId('artifact-copy').addEventListener('click', () => {
       const artifact = currentArtifact();
       if (artifact) navigator.clipboard.writeText(artifact.code).then(() => notice('Artifact copied.')).catch(report);

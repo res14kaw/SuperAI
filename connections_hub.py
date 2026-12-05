@@ -47,7 +47,7 @@ from database import open_database
 _KEY_NAME = ".superai_secret.key"
 _STORE_NAME = "connections.enc"
 _LOCK_NAME = ".connections.lock"
-_MAX_VAULT_SIZE = 4 * 1024 * 1024
+MAX_VAULT_BYTES = 4 * 1024 * 1024
 _ACTION_TTL = 300
 _DPAPI_ENTROPY = b"SuperAI Connections key v1"
 _DESCRIPTIONS = {
@@ -330,14 +330,11 @@ class ConnectionsHub:
         except ValueError as exc:
             raise ConnectionError("The machine-bound Connections vault key is invalid.") from exc
 
-    def _load(self):
-        path = self.state_dir / _STORE_NAME
-        if not path.exists():
-            return {}
+    def _decode_vault(self, payload):
         try:
-            if path.stat().st_size > _MAX_VAULT_SIZE:
+            if not 1 <= len(payload) <= MAX_VAULT_BYTES:
                 raise ValueError
-            data = json.loads(self._cipher().decrypt(path.read_bytes()))
+            data = json.loads(self._cipher().decrypt(payload))
             if data["version"] != 1 or not isinstance(data["connections"], dict):
                 raise ValueError
             return data["connections"]
@@ -346,10 +343,64 @@ class ConnectionsHub:
                 raise
             raise ConnectionError("The local Connections vault could not be verified or decrypted.") from exc
 
+    def _load(self):
+        payload = self.backup_vault_payload()
+        return {} if payload is None else self._decode_vault(payload)
+
+    @contextmanager
+    def backup_lock(self):
+        """Keep encrypted vault reads and replacements in one storage epoch."""
+        with self._locked():
+            yield
+
+    def backup_vault_payload(self) -> bytes | None:
+        """Read ciphertext while the caller holds the vault storage lock."""
+        try:
+            with (self.state_dir / _STORE_NAME).open("rb") as stream:
+                payload = stream.read(MAX_VAULT_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if not 1 <= len(payload) <= MAX_VAULT_BYTES:
+            raise ConnectionError("The local Connections vault has an invalid size.")
+        return payload
+
+    def backup_vault_secrets(self, payload: bytes | None) -> tuple[str, ...]:
+        """Check a backup's ciphertext and return literals for local redaction."""
+        if payload is None:
+            return ()
+        records = self._decode_vault(payload)
+        try:
+            if len(records) > 50:
+                raise ValueError
+            values = set()
+            for identifier, record in records.items():
+                if (record["id"] != identifier or record["kind"] not in _KINDS or type(record["enabled"]) is not bool
+                        or not all(isinstance(record[field], str) for field in
+                                   ("label", "status", "test_note", "created_at", "updated_at", "revision"))):
+                    raise ValueError
+                validate_config(record["kind"], record["config"], require_eligible=False)
+                values.update(_secrets(record["config"]))
+        except (ConnectionError, ValueError, KeyError, TypeError, UnicodeError) as exc:
+            raise ConnectionError("The Connections vault does not contain valid SuperAI records.") from exc
+        return tuple(sorted(values, key=len, reverse=True))
+
+    def write_backup_vault(self, payload: bytes | None) -> None:
+        """Atomically replace previously checked ciphertext under backup_lock."""
+        path = self.state_dir / _STORE_NAME
+        if payload is None:
+            path.unlink(missing_ok=True)
+        else:
+            _atomic_bytes(path, payload)
+
+    def invalidate_backup_approvals(self) -> None:
+        """Invalidate prepared actions after the restore commits."""
+        self._execution_key = secrets.token_bytes(32)
+        self._used.clear()
+
     def _save(self, records):
         payload = _json({"version": 1, "connections": records}).encode("utf-8")
         token = self._cipher(create=True).encrypt(payload)
-        if len(token) > _MAX_VAULT_SIZE:
+        if len(token) > MAX_VAULT_BYTES:
             raise ConnectionError("The local Connections vault has reached its storage limit.")
         _atomic_bytes(self.state_dir / _STORE_NAME, token)
 

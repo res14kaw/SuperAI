@@ -261,9 +261,17 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
         expect(page.get_by_text("Active work stopped.", exact=True)).to_be_visible()
         expect(stop).to_be_enabled()
         expect(send).to_be_visible()
+        partial = page.get_by_text("Waiting for stop.", exact=True)
+        recovery = page.get_by_role("button", name="Retry / Continue", exact=True)
+        expect(partial).to_be_visible()
+        expect(recovery).to_be_visible()
+        if keyboard:
+            page.reload()
+            expect(partial).to_be_visible()
+            expect(recovery).to_be_visible()
 
 
-def run_test(page, expect, root, hub, provider_calls, cloud_calls):
+def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
     errors, console, bad_http, remote = [], [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("console", lambda msg: console.append(msg.text) if msg.type == "error" else None)
@@ -284,6 +292,11 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
         page.get_by_role("button", name=label, exact=True).click()
         dialog = page.get_by_role("dialog")
         expect(dialog.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+        if label == "Settings":
+            expect(dialog.get_by_role("button", name="Export Backup (.zip)", exact=True)).to_be_visible()
+            expect(dialog.get_by_role("button", name="Restore Backup", exact=True)).to_be_visible()
+            expect(dialog.get_by_label("Persona preset").get_by_role("option", name="Direct Unfiltered Assistant", exact=True)).to_be_attached()
+            expect(dialog.get_by_role("button", name="Use Direct Unfiltered Assistant", exact=True)).to_be_visible()
         dialog.get_by_role("button", name="Close dialog", exact=True).click()
 
     page.keyboard.press("Control+e")
@@ -408,8 +421,18 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
     assert response.ok, response.text()
     page.get_by_role("button", name="Workspace Files", exact=True).click()
     page.get_by_role("button", name="Open fixture.py").click()
-    expect(page.get_by_label("Edit fixture.py")).to_have_value(fixture)
-    page.get_by_label("Edit fixture.py").fill("print('edited workspace result')\n")
+    editor = page.get_by_label("Edit fixture.py")
+    diff_view = page.get_by_role("button", name="Diff View", exact=True)
+    undo = page.get_by_role("button", name="Undo Last Edit", exact=True)
+    diff = page.locator("#workspace-diff-code")
+    expect(editor).to_have_value(fixture)
+    editor.fill("print('edited workspace result')\n")
+    diff_view.click()
+    expect(page.get_by_text("Unsaved changes · fixture.py", exact=True)).to_be_visible()
+    expect(diff.locator(".diff-removed")).to_contain_text("workspace run verified")
+    expect(diff.locator(".diff-added")).to_contain_text("edited workspace result")
+    expect(undo).to_be_disabled()
+    page.get_by_role("button", name="Code Editor", exact=True).click()
     page.get_by_role("button", name="Save to workspace").click()
     expect(page.get_by_text("Saved fixture.py.")).to_be_visible()
     page.get_by_role("button", name="Run artifact", exact=True).click()
@@ -421,6 +444,45 @@ def run_test(page, expect, root, hub, provider_calls, cloud_calls):
     archive = data.value.path().read_bytes()
     with ZipFile(BytesIO(archive)) as package:
         assert package.read("fixture.py") == b"print('edited workspace result')\n"
+
+    diff_view.click()
+    expect(page.get_by_text("Edited · fixture.py", exact=True)).to_be_visible()
+    expect(diff.locator(".diff-removed")).to_contain_text("workspace run verified")
+    expect(diff.locator(".diff-added")).to_contain_text("edited workspace result")
+    undo.click()
+    dialog.get_by_role("button", name="Undo edit", exact=True).click()
+    expect(editor).to_have_value(fixture)
+    assert page.request.get(f"{root}/api/workspace/file?path=fixture.py").json()["content"] == fixture
+
+    # Exercise the conflict through the authenticated request context without an expected console resource error.
+    file_url = f"{root}/api/workspace/file?path=fixture.py"
+    assert page.request.put(file_url, data={"content": "print('reviewed edit')\n"}).ok
+    stale = page.request.get(f"{root}/api/workspace/diff?path=fixture.py").json()
+    replacement = "print('newer edit remains')\n"
+    assert page.request.put(file_url, data={"content": replacement}).ok
+    rejected = page.request.post(f"{root}/api/workspace/undo", data={"path": "fixture.py", "edit_id": stale["edit_id"]})
+    assert rejected.status == 409
+    assert page.request.get(file_url).json()["content"] == replacement
+
+    page.get_by_role("button", name="Workspace Files", exact=True).click()
+    page.get_by_role("button", name="Open fixture.py").click()
+    expect(editor).to_have_value(replacement)
+    edited_run = "print('run from an unsaved edit')\n"
+    editor.fill(edited_run)
+    page.get_by_role("button", name="Run artifact", exact=True).click()
+    with page.expect_response(lambda item: item.url == f"{root}/api/workspace/run" and item.request.method == "POST") as executed:
+        dialog.get_by_role("button", name="Run in sandbox", exact=True).click()
+    assert executed.value.ok and executed.value.request.post_data_json["expected_content"] == replacement
+    expect(page.locator("#run-output")).to_contain_text("run from an unsaved edit")
+
+    workspace.delete("fixture.py")  # The same managed mutation used by the coding agent.
+    page.get_by_role("button", name="New chat", exact=True).click()
+    page.get_by_role("button", name="Toggle workbench", exact=True).click()
+    diff_view.click()
+    expect(page.get_by_text("Deleted · fixture.py", exact=True)).to_be_visible()
+    undo.click()
+    dialog.get_by_role("button", name="Undo edit", exact=True).click()
+    expect(editor).to_have_value(edited_run)
 
     page.keyboard.press("Control+n")
     expect(page.get_by_role("heading", name="What are we making?")).to_be_visible()
@@ -555,7 +617,8 @@ def main():
                     page = browser.new_page(viewport={"width": 1340, "height": 870}, accept_downloads=True)
                     page.set_default_timeout(8000)
                     authenticate_browser(page, playwright_api.expect, playwright_api.Error, root, bootstrap)
-                    run_test(page, playwright_api.expect, root, application.state.connections, provider_calls, cloud_calls)
+                    run_test(page, playwright_api.expect, root, application.state.connections, application.state.workspace,
+                             provider_calls, cloud_calls)
                 finally:
                     browser.close()
         finally:
