@@ -7,9 +7,10 @@ const groups = [
   ['cloud', 'AI Cloud Compute & Free GPUs', 'cloud', ['cloud']],
   ['mcp', 'MCP Servers', 'connections', []],
   ['custom', 'Custom API', 'connections', ['custom']],
+  ['youtube', 'YouTube Upload', 'chat', ['youtube']],
   ['system', 'System Agents', 'shield', []]
 ];
-const kindNames = { email: 'Email', github: 'GitHub', calendar: 'Calendar', discord: 'Discord', slack: 'Slack', telegram: 'Telegram Bot', custom: 'Custom REST API', cloud: 'Cloud inference' };
+const kindNames = { email: 'Email', github: 'GitHub', calendar: 'Calendar', discord: 'Discord', slack: 'Slack', telegram: 'Telegram Bot', custom: 'Custom REST API', cloud: 'Cloud inference', youtube: 'YouTube Upload' };
 const emailProviders = { gmail: 'Gmail', outlook: 'Outlook / Hotmail', yahoo: 'Yahoo', custom: 'Custom IMAP / SMTP' };
 const calendarProviders = { local: 'Local reminders', ics: 'Local ICS file or public ICS feed', google: 'Google Calendar ICS URL', caldav: 'CalDAV' };
 const defaultPresets = {
@@ -19,12 +20,13 @@ const defaultPresets = {
 };
 const cloudProviders = {
   groq: 'Groq Cloud', gemini: 'Google AI Studio / Gemini', openrouter: 'OpenRouter',
-  cloudflare: 'Cloudflare Workers AI', custom: 'Custom OpenAI-Compatible Endpoint'
+  cloudflare: 'Cloudflare Workers AI', huggingface: 'Hugging Face Free Credits', custom: 'Custom OpenAI-Compatible Endpoint'
 };
 const discoverableProviders = new Set(['groq', 'gemini', 'openrouter']);
 const providerKeyPages = {
   gemini: 'https://aistudio.google.com/app/apikey',
   openrouter: 'https://openrouter.ai/settings/keys',
+  huggingface: 'https://huggingface.co/settings/tokens',
 };
 
 function route(id) {
@@ -450,6 +452,11 @@ export function createConnectionsHub(deps) {
       };
       provider.addEventListener('change', renderProvider);
       renderProvider();
+    } else if (kind === 'youtube') {
+      dynamic.replaceChildren(secret('token', 'YouTube OAuth access token'),
+        element('p', { className: 'dialog-note', textContent: 'Use a Google OAuth access token with the youtube.upload scope. Uploads are private and require review.' }),
+        element('a', { href: 'https://developers.google.com/youtube/data/guides/uploading_a_video', target: '_blank',
+          rel: 'noopener noreferrer', textContent: 'YouTube OAuth setup ↗' }));
     } else if (kind === 'github') {
       dynamic.replaceChildren(secret('token', 'GitHub personal access token'), element('p', { className: 'dialog-note', textContent: 'Scope the token to the repositories and actions you want SuperAI to access.' }));
     } else if (kind === 'discord' || kind === 'slack') {
@@ -460,7 +467,7 @@ export function createConnectionsHub(deps) {
       dynamic.replaceChildren(url('Endpoint URL', 'https://api.example.org/v1/items'), choice('method', 'HTTP method', { GET: 'GET', HEAD: 'HEAD', POST: 'POST', PUT: 'PUT', PATCH: 'PATCH', DELETE: 'DELETE' }), secret('api_key', 'API key', true),
         element('div', { className: 'settings-row' }, input('auth_header', 'Auth header', { type: 'text', value: stored.auth_header ?? 'Authorization' }), input('auth_prefix', 'Auth prefix', { type: 'text', value: stored.auth_prefix ?? 'Bearer' }, 'Leave blank for a raw API key.')));
     }
-    formFields.push(dynamic, element('label', { className: 'hub-toggle' }, enabled, kind === 'cloud' ? 'Use this provider for cloud inference' : 'Enable for agents'));
+    formFields.push(dynamic, element('label', { className: 'hub-toggle' }, enabled, kind === 'cloud' ? 'Use this provider for cloud inference' : kind === 'youtube' ? 'Enable Studio uploads' : 'Enable for agents'));
     const form = formWithAction(formFields, editing ? 'Save changes' : 'Test & Connect', async () => {
       const config = {};
       for (const [key, node] of fields) {

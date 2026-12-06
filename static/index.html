@@ -96,6 +96,8 @@
         <button data-dialog="pins" aria-label="Pinned prompts" title="Pinned prompts"><svg class="icon"><use href="#icon-pin"></use></svg><span>Pinned prompts</span></button>
         <button data-dialog="memory" aria-label="Long-term memory" title="Long-term memory"><svg class="icon"><use href="#icon-memory"></use></svg><span>Long-term memory</span></button>
         <button data-dialog="models" aria-label="Model manager" title="Model manager"><svg class="icon"><use href="#icon-models"></use></svg><span>Model manager</span></button>
+        <button data-dialog="studio"><svg class="icon" aria-hidden="true"><use href="#icon-play"></use></svg><span>Studio</span></button>
+        <button data-dialog="live-data"><svg class="icon" aria-hidden="true"><use href="#icon-globe"></use></svg><span>Live Data</span></button>
         <button data-dialog="upgrade-scout"><svg class="icon" aria-hidden="true"><use href="#icon-models"></use></svg><span>AI Upgrade Scout</span></button>
         <button data-dialog="settings" aria-label="Settings" title="Settings"><svg class="icon"><use href="#icon-settings"></use></svg><span>Settings</span></button>
         <button class="custom-agent-trigger" data-dialog="custom-agents" aria-label="+ Create Custom Agent" title="Create Custom Agent"><svg class="icon" aria-hidden="true"><use href="#icon-plus"></use></svg><span>Create Custom Agent</span></button>
@@ -186,6 +188,7 @@
             <button id="artifact-diff-tab" data-workbench-tab="diff" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-diff"></use></svg><span>Diff View</span></button>
             <button id="artifact-preview-tab" data-workbench-tab="preview" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#icon-panel"></use></svg><span>Live App Preview</span></button>
             <button id="artifact-terminal-tab" data-workbench-tab="terminal" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-terminal"></use></svg><span>Terminal Output</span></button>
+            <button id="artifact-media-tab" data-workbench-tab="media" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-play"></use></svg><span>Media</span></button>
             <button id="artifact-files-tab" data-workbench-tab="files" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg><span>Workspace Files</span></button>
           </nav>
           <div class="artifact-toolbar" id="artifact-toolbar" hidden>
@@ -212,6 +215,7 @@
             <div class="files-header"><span id="workspace-file-count" role="status"></span><button class="icon-button" id="workspace-refresh" aria-label="Refresh workspace files" title="Refresh workspace files"><svg class="icon"><use href="#icon-refresh"></use></svg></button></div>
             <ul id="workspace-files-list" class="dialog-list"></ul>
           </section>
+          <section class="workbench-media" id="workbench-media" aria-label="Studio media" hidden><p>Open Studio to create or view media.</p></section>
           <section class="workbench-aider" id="workbench-aider" aria-label="Local Aider" hidden></section>
         </aside>
       </div>

@@ -69,6 +69,7 @@ export function createWorkbench(deps) {
     else {
       ++renderSerial;
       clearArtifactPreview(byId('artifact-view'));
+      byId('workbench-media').querySelector('video')?.pause();
     }
   }
 
@@ -512,6 +513,9 @@ export function createWorkbench(deps) {
     byId('workbench-files').hidden = tab !== 'files';
     byId('workbench-diff').hidden = tab !== 'diff';
     byId('workbench-aider').hidden = tab !== 'aider';
+    const media = byId('workbench-media');
+    media.hidden = tab !== 'media';
+    if (media.hidden) media.querySelector('video')?.pause();
     byId('workspace-aider').setAttribute('aria-pressed', String(tab === 'aider'));
     const target = byId('artifact-view');
     target.hidden = !displayable;
@@ -716,6 +720,22 @@ export function createWorkbench(deps) {
     }
   }
 
+  function openMedia(job, details) {
+    if (!/^\/api\/studio\/jobs\/[a-f0-9]{32}\/media$/.test(job.output)) return;
+    const label = job.details?.title || job.title || (job.kind === 'photo' ? 'Edited photo' : 'Studio project');
+    const video = job.kind === 'tiktok' || job.kind === 'nature';
+    const display = video
+      ? element('video', { controls: true, playsInline: true, preload: 'metadata', src: job.output, 'aria-label': label })
+      : element('img', { src: job.output, alt: label });
+    const options = button('Project details');
+    options.addEventListener('click', details);
+    const download = element('a', { className: 'button', href: job.output + '?download=true', download: '', textContent: 'Download' });
+    byId('workbench-media').replaceChildren(element('h3', { textContent: label }), display,
+      element('div', { className: 'form-actions' }, options, download));
+    tab = 'media';
+    setOpen(true);
+  }
+
   function bind() {
     byId('workspace-toggle').addEventListener('click', () => setOpen(!open));
     byId('workspace-close').addEventListener('click', () => setOpen(false));
@@ -759,7 +779,7 @@ export function createWorkbench(deps) {
   }
 
   return {
-    bind, reset, openArtifact, noteTool, updateStreamingArtifacts, clearStreamingArtifacts,
+    bind, reset, openArtifact, openMedia, noteTool, updateStreamingArtifacts, clearStreamingArtifacts,
     isRunning: () => busy || aiderBusy,
     noteStop: (count) => pushOutput(`Stopped ${count} workspace ${count === 1 ? 'process' : 'processes'}.`)
   };

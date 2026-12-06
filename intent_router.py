@@ -40,7 +40,23 @@ _DEFENSE_INTENTS = tuple((re.compile(pattern, re.IGNORECASE), tool) for pattern,
     (r"\b(?:sha-?256|hash this file|file integrity)\b", "sha256_file"),
     (r"\b(?:domain summary|inspect (?:this |the )?domain|domain details)\b", "domain_summary"),
 ))
+_STUDIO_INTENTS = tuple((re.compile(pattern, re.IGNORECASE), kind) for pattern, kind in (
+    (r"\b(?:what time (?:is it|in)|time zones?|time in (?:America|the US|Manila)|world clock|convert .{1,60} time)\b", "clock"),
+    (r"\b(?:weather|forecast|will it rain|chance of rain|temperature in)\b", "weather"),
+    (r"\b(?:stocks?|stock market|top (?:gainers|movers)|movers|crypto|ticker)\b|\bup\s+\d+(?:\.\d+)?\s*%|^check\s+(?-i:[A-Z]{1,6})\b(?=\s*(?:and\b|price\b|,|[?.!]|$))", "stocks"),
+    (r"\b(?:landscap(?:e|ing)|interior (?:design|redesign)|3d house|visual redesign)\b", "redesign"),
+    (r"\b(?:make|create|render|build|produce|generate)\b.{0,70}\b(?:youtube|nature sounds?|ambient video)\b|^nature sounds?$", "nature"),
+    (r"\b(?:make|create|render|build|produce|generate)\b.{0,70}\b(?:tiktok|video|photo reel)\b|^tiktok$", "tiktok"),
+    (r"\b(?:edit|crop|resize|enhance|retouch)\b.{0,70}\b(?:photo|image|picture|thumbnail)s?\b", "photo"),
+))
 _DOMAIN_MENTION = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*(?![\w-])")
+
+
+def studio_intent(message: str) -> str | None:
+    if re.search(r"\b(?:write|debug|implement|fix|refactor|test)\b.{0,60}\b(?:code|script|python|javascript|api|function)\b",
+                 message, re.IGNORECASE):
+        return None
+    return next((kind for pattern, kind in _STUDIO_INTENTS if pattern.search(message)), None)
 
 
 def defensive_intent(message: str) -> str | None:

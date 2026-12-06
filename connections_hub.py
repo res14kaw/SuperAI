@@ -70,6 +70,7 @@ _KINDS = {
     "telegram": ("Telegram", ("notify",)),
     "custom": ("Custom REST API", ("call",)),
     "cloud": ("AI Cloud Compute", ()),
+    "youtube": ("YouTube Upload", ()),
 }
 
 
@@ -192,6 +193,8 @@ def _destination(kind, config):
         return config["smtp_host"]
     if kind == "github":
         return "github.com"
+    if kind == "youtube":
+        return "youtube.googleapis.com"
     if kind == "telegram":
         return f"Telegram chat {config['chat_id']}"
     target = cloud_url(config) if kind == "cloud" else config.get("url")
@@ -432,6 +435,23 @@ class ConnectionsHub:
                           for record in self._load().values() if record["kind"] == "cloud" and record["enabled"]
                           and record["config"].get("free_plan_confirmed") is True]
         return sorted(candidates, key=lambda record: record["priority"])
+
+    def youtube_revision(self, identifier):
+        with self._locked():
+            record = self._found(self._load(), identifier)
+            if record["kind"] != "youtube" or not record["enabled"]:
+                raise ConnectionError("The YouTube upload connection is disabled.")
+            return hashlib.sha256(record["config"]["token"].encode("utf-8")).hexdigest()
+
+    def youtube_token(self, identifier, revision):
+        with self._locked():
+            record = self._found(self._load(), identifier)
+            if record["kind"] != "youtube" or not record["enabled"]:
+                raise ConnectionError("The YouTube upload connection is disabled.")
+            token = record["config"]["token"]
+            if hashlib.sha256(token.encode("utf-8")).hexdigest() != revision:
+                raise ConnectionError("The YouTube connection changed. Review the upload again.")
+            return token
 
     def import_legacy_cloud_keys(self, credentials) -> int:
         """Copy validated provider keys into the vault without network tests or enabling usage."""

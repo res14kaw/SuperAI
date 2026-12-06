@@ -39,6 +39,7 @@ from app import create_app
 from connections_hub import ConnectionsHub
 from database import DEFAULT_SETTINGS, Database, open_database
 from identity import SYSTEM_IDENTITY
+from intent_router import studio_intent
 from llm_router import CloudFailure, stream_cascade
 from model_download import assemble, fetch_segment
 from ollama_client import DEFAULT_MODEL, LocalModelChoice, Ollama, OllamaError
@@ -344,6 +345,129 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/threads", json={"title": title})
         self.assertEqual(response.status_code, 201)
         return f"/api/threads/{response.json()['id']}"
+
+    async def test_studio_photo_routes_keep_uploads_private_and_serve_media(self):
+        source = BytesIO()
+        Image.new("RGB", (80, 100), "#1c6486").save(source, format="PNG")
+        reply = await self.client.post(
+            "/api/studio/jobs",
+            data={"settings": json.dumps({"kind": "photo", "aspect": "1:1"})},
+            files={"photo": ("untrusted-name.png", source.getvalue(), "image/png")},
+        )
+        self.assertEqual(reply.status_code, 202, reply.text)
+        await asyncio.wait_for(self.app.state.studio.active, timeout=12)
+        path = f"/api/studio/jobs/{reply.json()['id']}"
+        job = (await self.client.get(path)).json()
+        self.assertEqual(job["state"], "done", job)
+        self.assertEqual(job["details"]["width"], 1080)
+        served = await self.client.get(job["output"], headers={"Range": "bytes=0-9"})
+        self.assertEqual(served.status_code, 206)
+        self.assertEqual(served.headers["content-type"], "image/jpeg")
+        self.assertEqual(len(served.content), 10)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1:8000") as visitor:
+            self.assertEqual((await visitor.get(job["output"])).status_code, 403)
+
+    async def test_stop_cancels_a_studio_job_without_publishing_output(self):
+        source = BytesIO()
+        Image.new("RGB", (55, 70)).save(source, format="PNG")
+
+        def render(*_args, **_kwargs):
+            self.app.state.studio.cancel_event.wait(3)
+            return {"width": 1080}
+
+        with patch("studio_routes.edit_photo", side_effect=render):
+            result = await self.client.post(
+                "/api/studio/jobs", data={"settings": '{"kind":"photo"}'},
+                files={"photo": ("frame.png", source.getvalue(), "image/png")},
+            )
+            self.assertEqual(result.status_code, 202)
+            stop = await self.client.post("/api/stop")
+            self.assertEqual(stop.json()["cancelled"], 1)
+            await asyncio.wait_for(self.app.state.studio.active, timeout=7)
+        path = f"/api/studio/jobs/{result.json()['id']}"
+        self.assertEqual((await self.client.get(path)).json()["state"], "stopped")
+        self.assertEqual((await self.client.get(path + "/media")).status_code, 404)
+
+    async def test_studio_routes_live_data_and_keeps_offline_lookups_local(self):
+        self.assertIsNone(studio_intent("check the logs"))
+        self.assertIsNone(studio_intent("check my email"))
+        self.assertEqual(studio_intent("Check NVDA and AAPL"), "stocks")
+        thread = await self.make_thread()
+        with patch("studio_routes.stock_market_agent", new=AsyncMock(return_value="Market fixture")) as stocks:
+            public = await self.client.post(
+                thread + "/chat", json={"message": "Show stocks up 5% today."},
+            )
+            self.assertEqual(events(public)[-1][1]["message"]["content"], "Market fixture")
+            private = await self.client.post(
+                thread + "/chat", json={"message": "Show stocks up 5% today.", "routing_mode": "offline"},
+            )
+            self.assertIn("needs a network connection", events(private)[-1][1]["message"]["content"])
+            stocks.assert_awaited_once()
+        with patch("studio_routes.weather_agent", new=AsyncMock(return_value="London fixture")) as weather:
+            result = await self.client.get("/api/studio/data/weather", params={"query": "London"})
+            self.assertEqual(result.json()["content"], "London fixture")
+            weather.assert_awaited_once_with("Weather in London", location="Pasig, Metro Manila, Philippines")
+        clock = await self.client.post(thread + "/chat", json={"message": "What time is it in America?", "routing_mode": "offline"})
+        self.assertIn("Manila", events(clock)[-1][1]["message"]["content"])
+        creator = await self.client.post(thread + "/chat", json={"message": "Make a TikTok video."})
+        self.assertIn(("studio", {"kind": "tiktok"}), events(creator))
+
+    async def test_studio_youtube_requires_unexpired_one_use_approval_and_protects_the_token(self):
+        identifier = "a" * 32
+        folder = self.directory / "superai_workspace" / "media" / identifier
+        folder.mkdir(parents=True)
+        media = folder / "video.mp4"
+        media.write_bytes(b"reviewed video fixture")
+        (folder / "result.json").write_text(json.dumps({
+            "kind": "nature", "state": "done", "title": "Rain",
+            "details": {"title": "Rain", "description": "Original background.", "tags": ["rain"]},
+        }), encoding="utf-8")
+        token = "ya29." + "test-only-token-" * 3
+        account = self.app.state.connections.save("youtube", "Test channel", {"token": token}, test=False)
+        path = f"/api/studio/jobs/{identifier}/youtube"
+        with patch("studio_routes.youtube_upload", return_value="123456789ab") as upload:
+            unauthorized = await self.client.post(path, json={"allow": True, "approval": "f" * 32})
+            self.assertEqual(unauthorized.status_code, 409)
+            review = await self.client.post(path + "/preview", json={"connection_id": account["id"]})
+            self.assertEqual(review.status_code, 200, review.text)
+            self.assertNotIn(token, (await self.client.get("/api/connections")).text)
+            self.assertNotIn(token, review.text)
+            approval = review.json()["approval"]
+            self.assertEqual((await self.client.post(path, json={"allow": False, "approval": approval})).status_code, 200)
+            self.assertEqual((await self.client.post(path, json={"allow": True, "approval": approval})).status_code, 409)
+            upload.assert_not_called()
+            review = await self.client.post(path + "/preview", json={"connection_id": account["id"]})
+            approval = review.json()["approval"]
+            approved = await self.client.post(path, json={"allow": True, "approval": approval})
+            self.assertEqual(approved.json()["url"], "https://youtu.be/123456789ab")
+            self.assertEqual((await self.client.post(path, json={"allow": True, "approval": approval})).status_code, 409)
+            upload.assert_called_once()
+            self.assertEqual(upload.call_args.args[2], token)
+
+    async def test_studio_cloud_pool_exhaustion_falls_back_to_ollama(self):
+        providers = [
+            {"provider": "cloudflare", "account_id": "a" * 32},
+            {"provider": "huggingface"}, {"provider": "gemini"}, {"provider": "openrouter"},
+        ]
+        providers = [{**item, "api_key": "fixture_free_cloud_token", "free_plan_confirmed": True}
+                     for item in providers]
+        attempted = []
+
+        async def quota_failure(provider, _messages, _temperature):
+            attempted.append(provider["provider"])
+            if provider.get("free_plan_confirmed"):
+                raise CloudFailure("free quota reached")
+            yield "Unexpected route"
+
+        async def local():
+            yield "Local result"
+
+        stream = stream_cascade([{"role": "user", "content": "Explain binary search."}], providers, local,
+                                mode="auto", private=False, allow_cloud=True, cloud_attempt=quota_failure)
+        frames = [(event, payload) async for event, payload in stream]
+        self.assertEqual(attempted, ["gemini", "openrouter", "huggingface", "cloudflare"])
+        self.assertEqual(frames[-1][1]["provider"], "ollama")
+        self.assertIn(("token", {"content": "Local result"}), frames)
 
     async def test_repo_map_symbol_search_and_agent_dispatch(self):
         workspace = self.app.state.workspace
@@ -944,6 +1068,31 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.delete(f"{thread}/documents/{doc_id}")).status_code, 204)
         self.assertEqual((await self.client.delete(thread)).status_code, 204)
         self.assertEqual((await self.client.get(thread)).status_code, 404)
+
+    async def test_fresh_local_chat_accepts_a_full_migration_profile(self):
+        custom = "Answer in a practical and direct tone. " * 82 + "Report the result first."
+        memories = [
+            f"Preference {index}: Begin with the verified result and give the exact next step "
+            "when an action needs user input or explicit approval."
+            for index in range(1, 26)
+        ]
+        self.assertGreater(len("\n".join(f"- {memory}" for memory in memories).encode("utf-8")), 2800)
+        self.assertEqual((await self.client.patch("/api/settings", json={"system_prompt": custom})).status_code, 200)
+        for memory in memories:
+            self.assertEqual((await self.client.post("/api/memory", json={"content": memory})).status_code, 201)
+
+        thread = await self.make_thread()
+        response = await self.client.post(f"{thread}/chat", json={
+            "message": "What is my preferred answer style?", "routing_mode": "offline",
+        })
+        frames = events(response)
+        self.assertEqual(frames[-1][0], "done")
+        self.assertEqual(next(data["provider"] for event, data in frames if event == "route"), "ollama")
+        messages = self.ollama.payloads[-1]["messages"]
+        self.assertEqual([message["role"] for message in messages], ["system", "user"])
+        self.assertIn(custom, messages[0]["content"])
+        for memory in memories:
+            self.assertIn(f"- {memory}\n", messages[0]["content"])
 
     async def test_only_explicit_values_reach_web_tools(self):
         thread = await self.make_thread()

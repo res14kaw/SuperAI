@@ -6,6 +6,7 @@ import { requireSession } from './session.js';
 import { readAloud, startListening, stopSpeaking } from './voice.js';
 import { createWorkbench } from './workbench.js';
 import { createUpgradeScout } from './upgrade-scout.js';
+import { createStudio } from './studio.js';
 
 const byId = (id) => document.getElementById(id);
 const state = {
@@ -928,6 +929,10 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
           workbench.updateStreamingArtifacts(draft.artifacts);
           scrollToLatest();
         });
+      } else if (type === 'studio') {
+        const openStudio = button('Open Studio');
+        openStudio.addEventListener('click', () => studio.open(data.kind, { brief: content }));
+        assistant.captures.append(openStudio);
       } else if (type === 'sources') {
         shownSources = data.sources || [];
         renderSources(assistant.sources, shownSources);
@@ -1180,6 +1185,8 @@ function settingsDialog() {
   prompt.addEventListener('input', () => { persona.value = ''; });
   const temperature = element('input', { type: 'number', min: 0, max: 2, step: .05, required: true, value: state.settings.temperature });
   const context = element('input', { type: 'number', min: 2048, max: 16384, step: 1, required: true, value: state.settings.num_ctx });
+  const weatherLocation = element('input', { type: 'text', maxLength: 100, required: true,
+    value: state.settings.weather_location || 'Pasig, Metro Manila, Philippines' });
   const direct = button('Use Direct Unfiltered Assistant');
   direct.addEventListener('click', async () => {
     direct.disabled = true;
@@ -1195,10 +1202,10 @@ function settingsDialog() {
     }
   });
   const form = formWithAction([
-    field('Persona preset', persona), direct, field('System prompt', prompt),
+    field('Persona preset', persona), direct, field('System prompt', prompt), field('Default weather location', weatherLocation),
     element('div', { className: 'settings-row' }, field('Temperature', temperature, '0–2'), field('Context length', context, 'Up to 16,384 tokens'))
   ], 'Save settings', async () => {
-    await saveSettings({ system_prompt: prompt.value, temperature: Number(temperature.value), num_ctx: Number(context.value) });
+    await saveSettings({ system_prompt: prompt.value, temperature: Number(temperature.value), num_ctx: Number(context.value), weather_location: weatherLocation.value.trim() });
     byId('dialog').close();
     notice('Settings saved.');
   });
@@ -1507,6 +1514,17 @@ const workbench = createWorkbench({
   getMode: () => state.settings.mode, icon, notice, openDialog, report, formatSize, stop: stopWork
 });
 
+const studio = createStudio({
+  api, byId, button, element, field, formWithAction, openDialog, renderMarkdown, report,
+  openMedia: (job) => workbench.openMedia(job, () => studio.showResult(job))
+});
+
+function attachFiles(files) {
+  const photos = files.filter((file) => /^image\/(?:jpeg|png|webp)$/.test(file.type) || /\.(?:jpe?g|png|webp)$/i.test(file.name));
+  if (photos.length) studio.open(photos.length > 1 ? 'tiktok' : 'photo', { files: photos });
+  uploadDocuments(files.filter((file) => !photos.includes(file))).catch(report);
+}
+
 function initEvents() {
   byId('cloud-unlock').addEventListener('click', unlockCloudRouting);
   byId('new-thread').addEventListener('click', newChat);
@@ -1561,6 +1579,7 @@ function initEvents() {
       else if (kind === 'connections') connectionsHub.open();
       else if (kind === 'custom-agents') customAgents.open();
       else if (kind === 'upgrade-scout') upgradeScout.open();
+      else if (kind === 'studio' || kind === 'live-data') studio.open(kind === 'live-data' ? 'data' : 'tiktok');
       else collectionDialog(kind).catch(report);
     });
   }
@@ -1617,7 +1636,7 @@ function initEvents() {
   });
   byId('upload').addEventListener('click', () => byId('document-input').click());
   byId('document-input').addEventListener('change', (event) => {
-    uploadDocuments([...event.target.files]).catch(report);
+    attachFiles([...event.target.files]);
     event.target.value = '';
   });
   let dragDepth = 0;
@@ -1643,7 +1662,7 @@ function initEvents() {
     event.preventDefault();
     dragDepth = 0;
     byId('drop-overlay').hidden = true;
-    uploadDocuments([...event.dataTransfer.files]).catch(report);
+    attachFiles([...event.dataTransfer.files]);
   });
   window.addEventListener('dragover', (event) => { if (isFileDrag(event)) event.preventDefault(); });
   window.addEventListener('drop', (event) => { if (isFileDrag(event)) event.preventDefault(); });

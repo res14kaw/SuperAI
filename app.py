@@ -59,6 +59,7 @@ from intent_router import (
     match_custom_agent,
     mcp_actions,
     repo_actions,
+    studio_intent,
 )
 from legacy_key_import import migrate_legacy_keys
 from llm_router import stream_cascade
@@ -86,6 +87,13 @@ from remote_phone import LoginRateLimited, PhoneAccessError, PhonePeer, RemotePh
 from research import research_events
 from selection_edit import SelectionApply, SelectionEdits, SelectionRequest
 from session_auth import COOKIE_NAME, PHONE_SESSION_TTL, SessionAuth
+from studio_routes import (
+    MAX_STUDIO_REQUEST,
+    Studio,
+    install_data_route,
+    install_studio_routes,
+    studio_data,
+)
 from system_agents import (
     GROUPS,
     SystemAgents,
@@ -198,6 +206,7 @@ class Settings(Input):
     num_ctx: int | None = Field(default=None, ge=2048, le=16384)
     mode: Literal["safe", "autonomous"] | None = None
     routing_mode: RoutingMode | None = None
+    weather_location: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[^\x00-\x1f\x7f]+$")
 
 
 class PhoneControl(Input):
@@ -397,7 +406,9 @@ def build_prompt(settings, history, message, memory, sources, *, agent, deep_res
         reference_blocks.append(quarantine(block) if item.get("external") else block)
     reference_text = "\n".join(reference_blocks)
     memory_text = "\n".join(f"- {item['content']}" for item in memory)
-    memory_text = memory_text.encode("utf-8")[: min(budget // 6, 2800)].decode("utf-8", "ignore")
+    # Give imported profiles room alongside a custom prompt while reserving
+    # most of the available budget for references and conversation history.
+    memory_text = memory_text.encode("utf-8")[: min(budget // 3, 4096)].decode("utf-8", "ignore")
     if memory_text or reference_text:
         persona += f"\n\n{REFERENCE_RULES}\n\nSaved memory:\n{memory_text}\n\nReferences:\n{reference_text}"
         budget -= len(memory_text.encode("utf-8")) + len(reference_text.encode("utf-8"))
@@ -440,6 +451,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         state_dir.mkdir(parents=True, exist_ok=True)
         application.state.ollama = ollama_factory()
         application.state.workspace = workspace_factory(state_dir / "superai_workspace")
+        application.state.studio = Studio(state_dir / "superai_workspace")
         application.state.connections = connections_factory(state_dir, workspace=application.state.workspace)
         application.state.system_agents = system_agents_factory(state_dir, application.state.workspace)
         application.state.code_index = CodeIndex(application.state.workspace)
@@ -477,6 +489,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             try:
                 application.state.workspace.cancel_all()
                 application.state.activities.stop()
+                application.state.studio.cancel()
                 try:
                     await application.state.mcp.close()
                 finally:
@@ -520,6 +533,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             path = request.url.path
             if path == "/remote-login":
                 limit = 4096
+            elif path == "/api/studio/jobs":
+                limit = MAX_STUDIO_REQUEST
             elif path.endswith("/documents"):
                 limit = MAX_UPLOAD_BYTES + 65_536
             elif path.endswith("/transcribe"):
@@ -881,7 +896,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
     @application.post("/api/stop")
     async def stop_all():
         subprocesses = application.state.workspace.cancel_all()
-        cancelled = application.state.activities.stop()
+        cancelled = application.state.activities.stop() + application.state.studio.cancel()
         return {"cancelled": cancelled, "subprocesses": subprocesses}
 
     def connected_call(operation, *args, **kwargs):
@@ -961,6 +976,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             raise HTTPException(422, application.state.redactor.text(str(exc))) from exc
 
     install_upgrade_routes(application, state_dir, workspace_call)
+    install_studio_routes(application)
+    install_data_route(application)
 
     @application.get("/api/workspace/files")
     def workspace_files():
@@ -1184,6 +1201,30 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                             if system_group is None and defense_tool is None and not resume_id else None)
             remember = REMEMBER.fullmatch(message) if not (resume_id or body.agent or body.web_query or body.urls
                                                            or body.deep_research) else None
+            selected_studio = studio_intent(message) if not (
+                resume_id or body.agent or body.web_query or body.urls or body.deep_research or remember or defense_tool
+            ) else None
+            if selected_studio is not None:
+                private = thread_private or bool(current.get("quarantined")) or sensitive_text(private_input, redactor)
+                if selected_studio in {"clock", "weather", "stocks"}:
+                    yield sse("route", {"provider": "studio-data", "label": "Live Data", "mode": mode,
+                                        "privacy_lock": private, "private_locked": thread_private})
+                    reply = await studio_data(selected_studio, message, config | {"routing_mode": mode}, private=private)
+                else:
+                    reply = {
+                        "tiktok": "Open Studio to add photos and create a vertical video.",
+                        "nature": "Open Studio to choose an ambient soundscape and video length.",
+                        "photo": "Open Studio to add a photo and choose your edits.",
+                        "redesign": "Open Studio to add a photo and enter your redesign brief.",
+                    }[selected_studio]
+                    yield sse("studio", {"kind": selected_studio})
+                db.add_message(identifier, "user", message, model)
+                saved = db.add_message(identifier, "assistant", redactor.text(reply))
+                if current["title"] == "New chat":
+                    db.update_thread(identifier, " ".join(message.split())[:75])
+                yield sse("token", {"content": redactor.text(reply)})
+                yield sse("done", {"message": saved})
+                return
             if remember:
                 fact = remember[1].strip()
                 if not fact or len(fact) > 4000:

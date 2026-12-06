@@ -24,6 +24,7 @@ from privacy import SafeStream, SecretRedactor
 from web_tools import _resolve_public
 
 _MODES = frozenset({"auto", "turbo"})
+_STUDIO_POOL = ("gemini", "openrouter", "huggingface", "cloudflare")
 _PREFERRED_WITHOUT_GROQ = frozenset({"gemini", "openrouter"})
 _TEXT_ROLES = frozenset({"system", "user", "assistant"})
 _MAX_INPUT_BYTES = 64_000
@@ -79,6 +80,11 @@ def _ordered_providers(providers, mode):
         configured.append(config)
     if mode == "turbo":
         return sorted(configured, key=lambda item: (_LATENCIES.get(item["id"], float("inf")), item["priority"]))
+    if any(item["provider"] == "huggingface" for item in configured):
+        return sorted(configured, key=lambda item: (
+            _STUDIO_POOL.index(item["provider"]) if item["provider"] in _STUDIO_POOL else len(_STUDIO_POOL),
+            item["priority"],
+        ))
     return sorted(configured, key=lambda item: item["priority"])
 
 
@@ -281,7 +287,8 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
     redactor = SecretRedactor(hidden)
     public = _public_input(messages, redactor) if candidates else None
     providers_present = {candidate["provider"] for candidate in candidates}
-    if public is not None and providers_present & _PREFERRED_WITHOUT_GROQ and providers_present - _PREFERRED_WITHOUT_GROQ:
+    if (public is not None and "huggingface" not in providers_present and providers_present & _PREFERRED_WITHOUT_GROQ
+            and providers_present - _PREFERRED_WITHOUT_GROQ):
         await _prefer_groq_alternatives(candidates)
     attempt = cloud_attempt or _stream_provider
     pending: deque[tuple[dict[str, Any], str | None]] = deque((candidate, None) for candidate in candidates if public is not None)

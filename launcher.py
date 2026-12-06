@@ -125,7 +125,7 @@ def _dependencies_work():
     imports = (
         "import bs4, comtypes, cryptography, ddgs, defusedxml, docx, fastapi, httpx, icalendar, "
         "json_repair, openpyxl, PIL.ImageGrab, playwright.sync_api, psutil, pypdf, python_multipart, "
-        "recurring_ical_events, uvicorn, vosk"
+        "recurring_ical_events, uvicorn, vosk, edge_tts, imageio_ffmpeg, tzdata"
     )
     return subprocess.run([sys.executable, "-c", imports], cwd=PROJECT_DIR, check=False).returncode == 0
 

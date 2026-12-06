@@ -20,6 +20,7 @@ DEFAULT_SETTINGS = {
     "num_ctx": 8192,
     "mode": "safe",
     "routing_mode": "auto",
+    "weather_location": "Pasig, Metro Manila, Philippines",
     "system_agent_network": False,
     "system_agent_browser": False,
     "system_agent_health": False,

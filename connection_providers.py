@@ -52,15 +52,20 @@ CLOUD_PRESETS = {
                    "models": ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.2-3b-instruct"),
                    "website": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
                    "note": "Use Workers Free. Workers Paid bills usage beyond the daily free allocation."},
+    "huggingface": {"label": "Hugging Face Free Credits", "default_model": "Qwen/Qwen3-235B-A22B-Instruct-2507",
+                    "models": ("Qwen/Qwen3-235B-A22B-Instruct-2507", "openai/gpt-oss-20b"),
+                    "website": "https://huggingface.co/docs/inference-providers/en/pricing",
+                    "note": "Use a free account without paid credits or custom provider billing."},
     "custom": {"label": "Custom OpenAI-compatible", "default_model": "", "models": (), "website": "",
                "note": "Use a quota-only endpoint. SuperAI cannot verify the provider's billing plan."},
 }
 _CLOUD_BASES = {
     "groq": "https://api.groq.com/openai/v1", "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "huggingface": "https://router.huggingface.co/v1",
     "openrouter": "https://openrouter.ai/api/v1", "cloudflare": "https://api.cloudflare.com/client/v4/accounts",
 }
 _DEDICATED_CLOUD_HOSTS = frozenset({"api.groq.com", "generativelanguage.googleapis.com", "openrouter.ai", "api.cloudflare.com",
-                                    "api.openai.com", "api.anthropic.com"})
+                                    "api.openai.com", "api.anthropic.com", "router.huggingface.co"})
 LIVE_CLOUD_PROVIDERS = frozenset({"groq", "gemini", "openrouter"})
 MAIL_FIELDS = {"provider", "address", "password", "imap_host", "imap_port", "smtp_host", "smtp_port", "smtp_security"}
 CLOUD_FIELDS = {"provider", "api_key", "model", "priority", "account_id", "endpoint", "free_plan_confirmed"}
@@ -68,7 +73,7 @@ CONFIG_FIELDS = {
     "email": MAIL_FIELDS, "github": {"token"}, "calendar": {"provider", "url", "path", "username", "password"},
     "discord": {"url"}, "slack": {"url"}, "telegram": {"token", "chat_id"},
     "custom": {"url", "method", "api_key", "auth_header", "auth_prefix"},
-    "cloud": CLOUD_FIELDS,
+    "cloud": CLOUD_FIELDS, "youtube": {"token"},
 }
 SECRET_FIELDS = frozenset({"url", "password", "token", "api_key", "endpoint"})
 _BAD_HEADER = re.compile(r"[\x00-\x1f\x7f]")
@@ -449,6 +454,11 @@ def validate_config(kind, config, *, require_eligible=True):
         raise ConnectionError("The connection settings include an unsupported field.")
     if kind == "cloud":
         return validate_cloud_config(config, require_eligible=require_eligible)
+    if kind == "youtube":
+        token = checked_text(config.get("token", ""), "YouTube OAuth access token", 4096)
+        if not re.fullmatch(r"ya29\.[A-Za-z0-9_.-]{20,4080}", token):
+            raise ConnectionError("Enter a Google OAuth access token with the youtube.upload scope.")
+        return {"token": token}
     if kind == "email":
         provider = config.get("provider", "gmail")
         if provider not in {*EMAIL_PRESETS, "custom"}:
@@ -901,6 +911,8 @@ def _custom(config, args):
 def test_provider(kind, config, workspace):
     if kind == "cloud":
         return cloud_test(config)
+    if kind == "youtube":
+        return "untested", "OAuth token saved. YouTube verifies its upload scope when you approve the first private upload."
     if kind == "email":
         with _imap_session(config) as reader:
             if reader.noop()[0] != "OK":
