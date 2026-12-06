@@ -10,10 +10,10 @@ import re
 import shutil
 import time
 from collections import deque
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import Event
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
@@ -28,6 +28,7 @@ from live_data_agents import stock_market_agent, weather_agent, world_clock_agen
 from privacy import sensitive_text
 from session_auth import COOKIE_NAME
 from studio_cloud import StudioCloudError, vision_text, youtube_upload
+from tools import WorkspaceError
 from video_director import (
     MediaCancelled,
     MediaError,
@@ -37,10 +38,15 @@ from video_director import (
 )
 from youtube_studio import create_nature_video
 
+if TYPE_CHECKING:
+    from privacy import SecretRedactor
+    from tools import Workspace
+
 MAX_STUDIO_REQUEST = 31 * 1024 * 1024
 _MAX_IMAGE_BYTES = 6 * 1024 * 1024
 _JOB_ID = re.compile(r"[a-f0-9]{32}\Z")
 _OUTPUTS = {"tiktok": "video.mp4", "nature": "video.mp4", "photo": "photo.jpg", "redesign": "photo.jpg"}
+_PHOTO_COUNTS = {"tiktok": range(1, 6), "nature": range(1), "photo": range(1, 2), "redesign": range(1, 2)}
 _log = logging.getLogger("superai.studio")
 
 
@@ -73,9 +79,39 @@ class StudioApproval(BaseModel):
     approval: str = Field(pattern=r"^[a-f0-9]{32}$")
     allow: StrictBool
 
-def _local(request: Request) -> None:
-    if request.state.phone_peer:
+def _require_laptop(phone_peer: bool) -> None:
+    if phone_peer:
         raise HTTPException(403, "Use the laptop SuperAI window for Studio changes.")
+
+
+def _local(request: Request) -> None:
+    _require_laptop(request.state.phone_peer)
+
+
+def _check_photo_count(spec: StudioJob, count: int) -> None:
+    if count not in _PHOTO_COUNTS[spec.kind] or spec.kind == "tiktok" and spec.duration > 20:
+        raise HTTPException(422, "Choose the required photos and a 10–20 second duration for TikTok.")
+
+
+def _copy_studio_photos(workspace: Workspace, paths: list[str], folder: Path) -> list[Path]:
+    photos = []
+    for path in paths:
+        candidate = PureWindowsPath(path)
+        if not candidate.parts or candidate.anchor or len(path) > 220:
+            raise HTTPException(422, "Choose a relative workspace photo path.")
+        try:
+            with workspace._open_file(path) as (info, stream):
+                if not 1 <= info.st_size <= _MAX_IMAGE_BYTES:
+                    raise HTTPException(413, "Each photo must be 6 MB or smaller.")
+                data = stream.read(_MAX_IMAGE_BYTES + 1)
+                if len(data) != info.st_size:
+                    raise HTTPException(409, "The workspace photo changed while being copied. Review it and try again.")
+        except (WorkspaceError, OSError):
+            raise HTTPException(422, "Choose an existing photo inside the workspace.") from None
+        destination = folder / f"input-{len(photos)}"
+        destination.write_bytes(data)
+        photos.append(destination)
+    return photos
 
 
 def _file_digest(path: Path) -> str:
@@ -115,6 +151,50 @@ class Studio:
             return 0
         self.cancel_event.set()
         return 1
+
+    def queue(self, spec: StudioJob, temp: TemporaryDirectory, photos: list[Path], hub, redactor) -> dict:
+        if self.active is not None and not self.active.done():
+            raise HTTPException(409, "Studio is finishing another job.")
+        identifier = uuid4().hex
+        self.cancel_event.clear()
+        self.jobs[identifier] = {"id": identifier, "kind": spec.kind, "title": spec.title,
+                                 "state": "running", "status": "Queued"}
+        self.job_progress[identifier] = StudioProgress()
+        self.report_step(identifier, "studio.queued", "Preparing the Studio job…")
+        self.active = asyncio.create_task(self.run(identifier, spec, temp, photos, hub, redactor))
+        return self.jobs[identifier].copy()
+
+    async def start_workspace_job(self, kind: str, *, prompt: str, image_paths: list[str], workspace: Workspace,
+                                  redactor: SecretRedactor, phone_peer: bool, approved: bool) -> dict:
+        _require_laptop(phone_peer)
+        if not approved:
+            raise HTTPException(403, "Approve the local Studio job first.")
+        if kind not in {"tiktok", "nature", "photo"} or workspace.root != self.workspace:
+            raise HTTPException(422, "Choose a local photo, TikTok, or nature video job.")
+        if self.active is not None and not self.active.done():
+            raise HTTPException(409, "Studio is finishing another job.")
+        prompt = redactor.text(prompt).strip()
+        try:
+            if prompt.startswith("{"):
+                options = json.loads(prompt)
+                if not isinstance(options, dict) or {"kind", "cloud_vision", "cloud_voice"}.intersection(options):
+                    raise ValueError("Only local options are allowed.")
+            else:
+                options = {"title": prompt.partition("\n")[0][:100], "script": prompt[:750] if kind == "tiktok" else ""}
+            spec = StudioJob.model_validate({**options, "kind": kind})
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "Check the local Studio options. Cloud processing requires a separate Studio review.") from None
+        _check_photo_count(spec, len(image_paths))
+        temp = TemporaryDirectory(prefix="superai-studio-")
+        handed_off = False
+        try:
+            photos = _copy_studio_photos(workspace, image_paths, Path(temp.name))
+            job = self.queue(spec, temp, photos, None, redactor)
+            handed_off = True
+            return job
+        finally:
+            if not handed_off:
+                temp.cleanup()
 
     def folder(self, identifier: str) -> Path:
         folder = self.root / identifier
@@ -312,9 +392,7 @@ def install_studio_routes(application: FastAPI) -> None:
                 if spec is None:
                     raise HTTPException(422, "Check the Studio settings and try again.")
                 files = form.getlist("photo")
-                allowed = {"tiktok": range(1, 6), "nature": range(1), "photo": range(1, 2), "redesign": range(1, 2)}
-                if len(files) not in allowed[spec.kind] or (spec.kind == "tiktok" and spec.duration > 20):
-                    raise HTTPException(422, "Choose the required photos and a 10–20 second duration for TikTok.")
+                _check_photo_count(spec, len(files))
                 config = application.state.db.get_settings()
                 if spec.kind == "redesign" and (not spec.cloud_vision or not spec.script.strip()):
                     raise HTTPException(422, "Enter a redesign brief and approve cloud processing.")
@@ -327,18 +405,9 @@ def install_studio_routes(application: FastAPI) -> None:
                     destination = Path(temp.name) / f"input-{len(photos)}"
                     destination.write_bytes(await source.read(_MAX_IMAGE_BYTES + 1))
                     photos.append(destination)
-            if state.active is not None and not state.active.done():
-                raise HTTPException(409, "Studio is finishing another job.")
-            identifier = uuid4().hex
-            state.cancel_event.clear()
-            state.jobs[identifier] = {"id": identifier, "kind": spec.kind, "title": spec.title,
-                                      "state": "running", "status": "Queued"}
-            state.job_progress[identifier] = StudioProgress()
-            state.report_step(identifier, "studio.queued", "Preparing the Studio job…")
-            state.active = asyncio.create_task(state.run(identifier, spec, temp, photos,
-                                                         application.state.connections, application.state.redactor))
+            job = state.queue(spec, temp, photos, application.state.connections, application.state.redactor)
             handed_off = True
-            return state.info(identifier)
+            return job
         finally:
             if not handed_off:
                 temp.cleanup()

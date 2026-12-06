@@ -43,10 +43,12 @@ export function createStudio({ api, byId, button, element, field, formWithAction
         return;
       }
       watchers.delete(id);
-      watch.onJobEvent?.('result', job);
+      const shouldOpen = watch.onJobEvent?.('result', job) !== false;
       if (job.state === 'done') {
-        if (watch.status.isConnected && byId('dialog').open) byId('dialog').close();
-        openMedia(job);
+        if (shouldOpen) {
+          if (byId('dialog').contains(watch.status) && byId('dialog').open) byId('dialog').close();
+          openMedia(job);
+        }
       } else if (!watch.status.isConnected) {
         report(new Error(job.status));
       }
@@ -272,5 +274,5 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     openMedia(job);
   }
 
-  return { open, showResult };
+  return { open, showResult, watch };
 }

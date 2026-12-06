@@ -19,7 +19,7 @@ from connection_providers import (
     validate_cloud_config,
 )
 from connections_hub import ConnectionsHub
-from llm_router import CloudHTTPPool, stream_cascade
+from llm_router import CloudFailure, CloudHTTPPool, stream_cascade, stream_tool_turn
 
 PUBLIC_MESSAGES = [{"role": "system", "content": "You are SuperAI."}, {"role": "user", "content": "Write a haiku."}]
 ACCOUNT = "a" * 32
@@ -88,6 +88,10 @@ async def local_tokens():
 
 def sse_text(text):
     return b"data: " + json.dumps({"choices": [{"delta": {"content": text}}]}).encode("utf-8") + b"\n\n"
+
+
+def native_frame(delta, finish=None, *, model="fixture/live-tools:free"):
+    return b"data: " + json.dumps({"model": model, "choices": [{"delta": delta, "finish_reason": finish}]}).encode() + b"\n\n"
 
 
 class ResponseBody(httpx.AsyncByteStream):
@@ -428,6 +432,82 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await anext(stream))[0], "token")
             await stream.aclose()
         self.assertTrue(response.stream.closed if isinstance(response.stream, ResponseBody) else response.is_closed)
+
+
+class NativeToolRouterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        fresh_caches(self)
+        self.tools = [{"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}}]
+
+    async def turn(self, providers, **options):
+        options = {"mode": "auto", "private": False, "allow_cloud": True} | options
+        messages = options.pop("messages", PUBLIC_MESSAGES)
+        tools = options.pop("tools", self.tools)
+        return [event async for event in stream_tool_turn(messages, providers, tools, **options)]
+
+    async def test_split_tool_call_pins_free_model_and_sends_result_once(self):
+        requests = []
+        reasoning = {"type": "reasoning.encrypted", "data": "provider-metadata", "index": 0}
+
+        def responder(request):
+            wire = json.loads(request.content)
+            requests.append(wire)
+            if len(requests) == 2:
+                return provider_stream(native_frame({"content": "The answer."}, "stop"), b"data: [DONE]\n\n")
+            return provider_stream(
+                native_frame({"tool_calls": [{"index": 0, "id": "fixture_call", "type": "function",
+                                             "function": {"name": "web_search", "arguments": '{"query":'}}],
+                              "reasoning_details": [reasoning]}),
+                native_frame({"tool_calls": [{"index": 0, "function": {"arguments": '"fixture"}'}}]}),
+                native_frame({}, "tool_calls"),
+                b"data: [DONE]\n\n",
+            )
+
+        providers = [cloud("openrouter")]
+        with http_fixture(responder):
+            initial = await self.turn(providers)
+            self.assertEqual([event for event, _ in initial], ["route", "tool_calls", "done"])
+            assistant = initial[1][1]["message"]
+            self.assertEqual(assistant["tool_calls"][0]["function"], {"name": "web_search", "arguments": '{"query":"fixture"}'})
+            self.assertEqual(assistant["reasoning_details"], [reasoning])
+            result = {"role": "tool", "tool_call_id": "fixture_call", "content": "Public answer."}
+            followup = await self.turn(providers, tools=[], route=initial[-1][1], messages=[*PUBLIC_MESSAGES, assistant, result])
+        self.assertEqual(requests[0]["model"], "openrouter/free")
+        self.assertEqual(requests[0]["tools"], self.tools)
+        self.assertEqual(requests[0]["tool_choice"], "auto")
+        self.assertTrue(requests[0]["provider"]["require_parameters"])
+        self.assertEqual(requests[0]["provider"]["max_price"]["completion"], 0)
+        self.assertEqual(requests[1]["model"], "fixture/live-tools:free")
+        self.assertEqual(requests[1]["messages"][-2:], [assistant, result])
+        self.assertNotIn("tools", requests[1])
+        self.assertNotIn("tool_choice", requests[1])
+        self.assertEqual("".join(payload["content"] for event, payload in followup if event == "token"), "The answer.")
+
+    async def test_incomplete_tool_call_fails_over_without_dispatching(self):
+        def responder(request):
+            if request.headers["host"] == "openrouter.ai":
+                return provider_stream(native_frame({"tool_calls": [{"id": "0",
+                    "function": {"name": "web_search", "arguments": "{"}}]}))
+            return provider_stream(native_frame({"content": "Gemini answer."}, "stop"), b"data: [DONE]\n\n")
+
+        with http_fixture(responder):
+            frames = await self.turn([cloud("openrouter", 1), cloud("gemini", 2)])
+        self.assertEqual([body["provider"] for event, body in frames if event == "route"], ["gemini"])
+        self.assertNotIn("tool_calls", [name for name, _ in frames])
+
+    async def test_native_privacy_gates_run_before_dns_or_http(self):
+        providers = [cloud("gemini"), cloud("openrouter")]
+        with http_fixture(lambda _: self.fail("No unreachable provider should be contacted")) as (resolve, client):
+            with self.assertRaises(CloudFailure):
+                await self.turn(providers, private=True)
+            with self.assertRaises(CloudFailure):
+                await self.turn(providers, allow_cloud=False)
+            with self.assertRaises(CloudFailure):
+                await self.turn(providers, mode="offline")
+            with self.assertRaises(CloudFailure):
+                await self.turn(providers, route={"provider": "gemini", "model": "unknown", "connection_id": "gemini"})
+        resolve.assert_not_called()
+        client.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "nt", "Windows DPAPI vault")

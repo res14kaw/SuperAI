@@ -8,8 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from agents import defensive_target_matches
 from connections_hub import ConnectionsHub
-from intent_router import defensive_intent, defensive_target_matches
 from legacy_key_import import read_legacy_keys
 from mcp_bridge import MCPBridge, MCPError
 from tools import Workspace
@@ -63,8 +63,6 @@ class DefensiveMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_lookup_requires_public_target_and_explicit_approval(self):
         operations = await self.bridge.discover("osint_defense")
         self.assertEqual(len(operations["tools"]), 8)
-        self.assertEqual(defensive_intent("Check the WHOIS for example.com"), "rdap_domain")
-        self.assertEqual(defensive_intent("Audit my code for security."), "audit_workspace_code")
         self.assertTrue(defensive_target_matches("dns_lookup", {"domain": "example.com"}, "Read DNS for example.com."))
         self.assertFalse(defensive_target_matches("dns_lookup", {"domain": "example.com"}, "Read DNS for unrelated.example.com."))
         with self.assertRaises(MCPError):

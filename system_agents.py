@@ -28,7 +28,6 @@ class AgentGroup:
     name: SystemGroup
     label: str
     description: str
-    intent: re.Pattern
 
     @property
     def setting(self):
@@ -38,18 +37,11 @@ class AgentGroup:
 GROUPS = {
     group.name: group
     for group in (
-        AgentGroup("screen", "Screen Troubleshooter", "Capture the active window and analyze it with a local vision model.",
-                   re.compile(r"\b(?:my screen|screen capture|active window|foreground window|screenshot of my)\b", re.IGNORECASE)),
-        AgentGroup("browser", "Chrome Browser Agent", "Inspect pages and prepare forms in an isolated browser window.",
-                   re.compile(r"\b(?:browser|chrome|chromium|web form|fill (?:out )?(?:the )?form|submit (?:the )?form)\b", re.IGNORECASE)),
-        AgentGroup("network", "Wi-Fi & Network Doctor", "Check adapters, addresses and connectivity, and propose targeted repairs.",
-                   re.compile(r"\b(?:wi-?fi|winsock|dhcp|network adapter|network doctor|flush dns|ipconfig)\b", re.IGNORECASE)),
-        AgentGroup("organizer", "File & Downloads Organizer", "Preview Desktop and Downloads sorting and duplicate cleanup.",
-                   re.compile(r"\b(?:organize|sort|move|rename|duplicates?|scan|preview)\b.*\b(?:downloads?|desktop|files?)\b|"
-                              r"\b(?:downloads?|desktop)\b.*\b(?:organize|sort|move|rename|duplicates?|scan|preview)\b", re.IGNORECASE | re.DOTALL)),
-        AgentGroup("health", "PC Health & Troubleshooting", "Check PC resources and prepare Windows maintenance actions.",
-                   re.compile(r"\b(?:pc health|pc performance|optimi[sz]e (?:my |the )?pc|sfc|dism|frozen app|"
-                              r"unresponsive app|startup apps?|event log|temp files?|disk space|CPU usage|RAM usage)\b", re.IGNORECASE)),
+        AgentGroup("screen", "Screen Troubleshooter", "Capture the active window and analyze it with a local vision model."),
+        AgentGroup("browser", "Chrome Browser Agent", "Inspect pages and prepare forms in an isolated browser window."),
+        AgentGroup("network", "Wi-Fi & Network Doctor", "Check adapters, addresses and connectivity, and propose targeted repairs."),
+        AgentGroup("organizer", "File & Downloads Organizer", "Preview Desktop and Downloads sorting and duplicate cleanup."),
+        AgentGroup("health", "PC Health & Troubleshooting", "Check PC resources and prepare Windows maintenance actions."),
     )
 }
 
@@ -103,12 +95,6 @@ class SystemStep(BaseModel):
     action: str = Field(min_length=1, max_length=64)
     arguments: dict = Field(default_factory=dict, max_length=32)
     text: str = Field(default="", max_length=3000)
-
-
-def choose_system_group(message: str, selected: SystemGroup | None):
-    if selected is not None:
-        return GROUPS[selected]
-    return next((group for group in GROUPS.values() if group.intent.search(message)), None)
 
 
 def _result_error(message: str, **flags):

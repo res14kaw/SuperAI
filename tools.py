@@ -330,11 +330,13 @@ class Workspace:
             del self._edits[next(iter(self._edits))]
 
     def write(self, path: str | Path, content: str, *, expected_content: str | None = None,
-              preserve_bom: bool = False) -> None:
+              preserve_bom: bool = False, expect_missing: bool = False) -> None:
         data = self._encode_text(content)
         with self._lock:
             target = self._path(path)
             before = self._snapshot(target)
+            if expect_missing and before.identity is not None:
+                raise WorkspaceConflict("A workspace file appeared at this path. Review it before trying again.")
             if expected_content is not None and (before.raw is None or _display_text(before.raw) != expected_content):
                 raise WorkspaceConflict("The workspace file changed. Reopen it before saving your edits.")
             if preserve_bom and before.raw is not None and before.raw.startswith(codecs.BOM_UTF8):
@@ -345,6 +347,20 @@ class Workspace:
                 return
             after = self._write_bytes(target, data, before)
             self._remember_edit(target, "create" if before.identity is None else "write", before, after)
+
+    def review_text_edit(self, path: str | Path, content: str) -> tuple[str | None, dict]:
+        """Return a diff and its exact text base for an approval-bound edit."""
+        proposed = self._encode_text(content)
+        with self._lock:
+            target = self._path(path)
+            before = self._snapshot(target)
+        if before.identity is None:
+            base = None
+        else:
+            base = _display_text(before.raw) if before.raw is not None else None
+            if base is None:
+                raise WorkspaceError("This edit requires a readable UTF-8 workspace file.")
+        return base, _edit_diff(target.relative_to(self.root).as_posix(), before.raw, proposed)
 
     def delete(self, path: str | Path) -> None:
         with self._lock:

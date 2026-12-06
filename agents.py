@@ -1,28 +1,16 @@
-"""Plan a local task and dispatch bounded workspace and connection actions."""
+"""Bounded local tools for explicitly selected workspace and connection workflows."""
 
 import asyncio
 import json
 import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
-from typing import Annotated, Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-
-from agent import coding_events, has_private_connection_data, parse_model_output
+from agent import coding_events, has_private_connection_data
 from chat_progress import progress, short_detail
 from connections_hub import ConnectionError
-from intent_router import defensive_target_matches
-from ollama_client import OllamaError
-
-
-class Plan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    steps: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=220)]] = Field(
-        min_length=1, max_length=6
-    )
-    focus: Literal["workspace", "connections", "mixed", "answer"] = "mixed"
-
+from osint_defense_mcp import EXTERNAL, public_domain
 
 _MCP_PROGRESS = {
     "sha256_file": "Checking the file's SHA-256 checksum...",
@@ -49,37 +37,10 @@ def stage(agent, status, summary):
     return {"agent": agent, "status": status, "summary": summary}
 
 
-async def plan_task(ollama, model, message, settings, available_roles, *, identity_prompt=""):
-    instructions = (
-        "Plan the user's task in one to six plain action steps, within the available roles. "
-        "Keep straightforward work to one to three steps. Each step should describe observable work, "
-        "with no private deliberation. Use focus 'connections' if the task only needs enabled connected tools, "
-        "'workspace' for local files and scripts, 'mixed' when it needs both, or 'answer' to answer from context. "
-        "This pass only returns the plan as JSON. Available roles: "
-        + ", ".join(available_roles)
-    )
-    if identity_prompt.strip():
-        identity = identity_prompt.encode("utf-8")[:min(6000, settings["num_ctx"] // 2)].decode("utf-8", "ignore")
-        instructions = f"{identity}\n\n{instructions}"
-    prompt = [{"role": "system", "content": instructions}, {"role": "user", "content": message[:3000]}]
-    payload = ollama.chat_payload(model, prompt, settings, stream=False, schema=Plan.model_json_schema())
-    payload["options"]["num_predict"] = min(450, payload["options"]["num_predict"])
-    try:
-        output = await ollama.request("POST", "/api/chat", payload)
-        return parse_model_output(output["message"]["content"], Plan)
-    except (OllamaError, KeyError, TypeError, ValueError, RecursionError):
-        return Plan(steps=["Identify the requested outcome and choose the relevant tools.",
-                           "Carry out the task and report the results."])
-
-
-def connected_specs(hub, message, context_length):
-    words = set(re.findall(r"\w+", message.casefold()))
-    available = sorted(hub.tool_specs(), key=lambda item: -len(words.intersection(re.findall(
-        r"\w+", f"{item['connection_label']} {item['action'].replace('_', ' ')} {item['description']}".casefold()
-    ))))
+def connected_specs(hub, context_length):
     budget = min(7000, context_length * 3 // 4)
     tools = []
-    for item in available:
+    for item in hub.tool_specs():
         size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
         if size <= budget:
             tools.append(item)
@@ -87,13 +48,17 @@ def connected_specs(hub, message, context_length):
     return tools
 
 
-def connection_focus(plan, specs, message):
-    if not specs:
+_DOMAIN_MENTION = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*(?![\w-])")
+
+
+def defensive_target_matches(tool, arguments, message):
+    if tool not in EXTERNAL:
+        return True
+    try:
+        domain = public_domain(arguments.get("domain", ""))
+    except (ValueError, AttributeError):
         return False
-    request = message.casefold()
-    names_tool = any(item["action"] in request or item["connection_label"].casefold() in request for item in specs)
-    mentions_workspace = re.search(r"\bworkspace\b|\.(?:py|bat|cmd|js|css|html)\b", request) is not None
-    return plan.focus == "connections" or (names_tool and not mentions_workspace)
+    return domain in {mention.casefold() for mention in _DOMAIN_MENTION.findall(message)}
 
 
 async def connected_events(hub, approvals, advertised, step, cancellation=None,
@@ -192,13 +157,10 @@ async def mcp_action_events(bridge, approvals, spec, step, cancellation, redacto
             bridge.discard(prepared)
 
 
-async def swarm_events(ollama, workspace, approvals, hub, model, messages, settings, current_mode, plan, specs,
-                       *, lock_private=None, mcp=None, mcp_specs=(), offline=False,
-                       **controls) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
-    focused = connection_focus(plan, specs, messages[-1]["content"])
-    task_instructions = "Approved task scope is the user's request. Use this working plan:\n" + "\n".join(
-        f"{index}. {step}" for index, step in enumerate(plan.steps, 1)
-    )
+async def local_agent_events(ollama, workspace, approvals, hub, model, messages, settings, current_mode, specs,
+                             *, lock_private=None, mcp=None, mcp_specs=(), offline=False,
+                             **controls) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+    task_instructions = "The user selected this local workflow. Choose tools only as needed for the request."
     extension_handler: Callable[..., AsyncGenerator[tuple[str, dict[str, Any]], None]] | None = None
     if specs or mcp_specs:
         advertised = {(item["connection_id"], item["action"]): item["connection_label"] for item in specs}
@@ -217,12 +179,9 @@ async def swarm_events(ollama, workspace, approvals, hub, model, messages, setti
                               "the user asked for related data or an external action. Keep local information out of unrelated tools.\n"
                               + json.dumps([*specs, *mcp_specs], ensure_ascii=False))
 
-    worker = "Connected Extensions" if focused else "Coder & Terminal"
-    yield "stage", stage(worker, "running", "Executing the plan with the tools relevant to this request.")
     stream = coding_events(ollama, workspace, approvals, model, messages, settings, current_mode,
                            task_instructions=task_instructions, extension_handler=extension_handler,
-                           connection_focus=focused, **controls)
+                           **controls)
     async with aclosing(stream):
         async for event, payload in stream:
             yield event, payload
-    yield "stage", stage(worker, "done", "The agent finished this task.")

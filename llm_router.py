@@ -2,11 +2,12 @@
 
 import asyncio
 import json
+import re
 import time
 from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -57,16 +58,23 @@ _DEFAULT_RATE_LIMIT_WAIT = 60
 _MAX_RATE_LIMIT_WAIT = 86_400
 _BILLING_WAIT = 300
 _LATENCIES = {}
+_TOOL_PROVIDERS = frozenset({"gemini", "openrouter"})
+_TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z")
+_CALL_ID = re.compile(r"[!-~]{1,256}\Z")
+_MAX_TOOL_CALLS = 5
+_MAX_TOOL_ARGUMENT_BYTES = 72_000
+_MAX_TOOL_METADATA_BYTES = 64_000
 
 
 class CloudFailure(RuntimeError):
     """A provider failure described without upstream messages or credentials."""
 
-    def __init__(self, message, *, model_unavailable=False, cooldown: float = 0, status=None):
+    def __init__(self, message, *, model_unavailable=False, cooldown: float = 0, status=None, partial=False):
         super().__init__(message)
         self.model_unavailable = model_unavailable
         self.cooldown = cooldown
         self.status = status
+        self.partial = partial
 
 
 class _NoProviderCookies(DefaultCookiePolicy):
@@ -78,6 +86,7 @@ class _NoProviderCookies(DefaultCookiePolicy):
 class SolUltraModel:
     id: str
     context_length: int
+    tool_capable: bool = field(default=False, compare=False)
 
 
 class CloudHTTPPool:
@@ -182,7 +191,8 @@ def _rank_sol_ultra_models(payload) -> tuple[SolUltraModel, ...]:
             continue
         context = min(length, SOL_ULTRA_CONTEXT)
         if model not in models or context < models[model].context_length:
-            models[model] = SolUltraModel(model, context)
+            parameters = row.get("supported_parameters")
+            models[model] = SolUltraModel(model, context, isinstance(parameters, list) and "tools" in parameters)
     return tuple(sorted(models.values(), key=lambda entry: (
         _sol_family(entry.id), -entry.context_length, entry.id,
     )))
@@ -292,7 +302,7 @@ def _fit_sol_context(messages, context_length):
     return [*required, *reversed(selected), last]
 
 
-async def _sol_ultra_candidates(configured, cloud_pool):
+async def _sol_ultra_candidates(configured, cloud_pool, *, require_tools=False):
     openrouter, gemini = {}, {}
     for item in configured:
         if item["provider"] == "openrouter":
@@ -308,7 +318,8 @@ async def _sol_ultra_candidates(configured, cloud_pool):
                 ranked = await get_live_sol_ultra_models(cloud_pool=cloud_pool)
         except TimeoutError:
             pass
-    selected = [*ranked[:_SOL_ULTRA_DIRECT_MODELS], SolUltraModel(_SOL_ULTRA_FREE_ROUTER, 200_000)]
+    direct = [model for model in ranked if not require_tools or model.tool_capable]
+    selected = [*direct[:_SOL_ULTRA_DIRECT_MODELS], SolUltraModel(_SOL_ULTRA_FREE_ROUTER, 200_000)]
     candidates = [
         {**config, "model": model.id, "resolved_model": model.id, "context_length": model.context_length}
         for model in selected for config in openrouter.values()
@@ -520,7 +531,156 @@ async def _response_tokens(response, native):
         raise CloudFailure("the provider returned no text")
 
 
-async def _stream_provider(config, messages, temperature, *, pool=None):
+def _argument_text(value):
+    try:
+        if isinstance(value, str) and len(value.encode("utf-8")) <= _MAX_TOOL_ARGUMENT_BYTES:
+            return value
+    except UnicodeError:
+        pass
+    raise CloudFailure("the provider returned oversized or invalid tool arguments")
+
+
+def _tool_call(raw):
+    function = raw.get("function") if isinstance(raw, dict) else None
+    if not isinstance(function, dict) or raw.get("type") != "function":
+        raise CloudFailure("the provider returned an invalid function call")
+    identifier, name = raw.get("id"), function.get("name")
+    if not isinstance(identifier, str) or not _CALL_ID.fullmatch(identifier):
+        raise CloudFailure("the provider returned an invalid tool call identifier")
+    if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
+        raise CloudFailure("the provider returned an invalid tool name")
+    call = {"type": "function", "id": identifier,
+            "function": {"name": name, "arguments": _argument_text(function.get("arguments"))}}
+    # Gemini may require the opaque thought signature on the next turn. Never expose it as chat text.
+    extra = raw.get("extra_content")
+    google = extra.get("google") if isinstance(extra, dict) else None
+    signature = google.get("thought_signature") if isinstance(google, dict) else None
+    if isinstance(signature, str) and signature.isascii() and 0 < len(signature) <= _MAX_TOOL_METADATA_BYTES:
+        call["extra_content"] = {"google": {"thought_signature": signature}}
+    return call
+
+
+def _merge_tool_chunk(calls, fragments):
+    if not isinstance(fragments, list) or len(fragments) > _MAX_TOOL_CALLS:
+        raise CloudFailure("the provider returned invalid tool-call deltas")
+    for position, fragment in enumerate(fragments):
+        if not isinstance(fragment, dict) or fragment.get("type", "function") != "function":
+            raise CloudFailure("the provider returned an unsupported tool call")
+        # Gemini OpenAI compatibility can omit `index` for a complete call.
+        identifier = fragment.get("id")
+        index = fragment.get("index")
+        if "index" not in fragment:
+            index = position
+            if isinstance(identifier, str):
+                previous = next((offset for offset, call in calls.items() if call.get("id") == identifier), None)
+                if previous is not None:
+                    index = previous
+                elif index in calls and calls[index].get("id") is not None:
+                    index = next((offset for offset in range(_MAX_TOOL_CALLS) if offset not in calls), -1)
+        if type(index) is not int or not 0 <= index < _MAX_TOOL_CALLS:
+            raise CloudFailure("the provider returned an invalid tool call index")
+        call = calls.setdefault(index, {"type": "function", "function": {"name": "", "arguments": ""}})
+        if identifier is not None:
+            if not isinstance(identifier, str) or not _CALL_ID.fullmatch(identifier) or call.get("id", identifier) != identifier:
+                raise CloudFailure("the provider returned a mismatched tool call identifier")
+            call["id"] = identifier
+        if fragment.get("extra_content") is not None:
+            call["extra_content"] = fragment["extra_content"]
+        function = fragment.get("function")
+        if function is None:
+            continue
+        if not isinstance(function, dict):
+            raise CloudFailure("the provider returned invalid function deltas")
+        for key, limit in (("name", 64), ("arguments", _MAX_TOOL_ARGUMENT_BYTES)):
+            chunk = function.get(key)
+            if chunk is None:
+                continue
+            if not isinstance(chunk, str) or len(call["function"][key]) + len(chunk) > limit:
+                raise CloudFailure("the provider exceeded the tool call size limit")
+            call["function"][key] += chunk
+
+
+def _reasoning_details(values):
+    if not isinstance(values, list) or len(values) > 1024:
+        raise CloudFailure("the provider returned invalid reasoning metadata")
+    if any(not isinstance(detail, dict) for detail in values):
+        raise CloudFailure("the provider returned invalid reasoning metadata")
+    if len(json.dumps(values, ensure_ascii=True)) > _MAX_TOOL_METADATA_BYTES:
+        raise CloudFailure("the provider exceeded the reasoning metadata size limit")
+    return values
+
+
+async def _tool_frames(response):
+    content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        raise CloudFailure("the provider returned an unsupported compressed response")
+    if content_type == "text/event-stream":
+        async for frame in _sse_frames(response):
+            yield frame
+    elif content_type == "application/json":
+        data = bytearray()
+        async for chunk in response.aiter_raw():
+            if len(data) + len(chunk) > _MAX_STREAM_BYTES:
+                raise CloudFailure("the cloud response exceeded the local size limit")
+            data.extend(chunk)
+        yield data
+    else:
+        raise CloudFailure("the cloud endpoint did not return a supported response")
+
+
+async def _response_tool_events(response) -> AsyncGenerator[tuple[str, Any], None]:
+    calls = {}
+    reasoning = []
+    model = None
+    had_text = ended = False
+    finish_reason = None
+    async for frame in _tool_frames(response):
+        if frame.strip() == b"[DONE]":
+            ended = True
+            break
+        packet = _parse_response(frame)
+        if not isinstance(packet, dict) or packet.get("error"):
+            raise CloudFailure("the provider reported an inference error")
+        if model is None and isinstance(identifier := packet.get("model"), str) and _MODEL_ID.fullmatch(identifier):
+            model = identifier
+        choices = packet.get("choices") or []
+        if not isinstance(choices, list) or len(choices) > 1 or (choices and not isinstance(choices[0], dict)):
+            raise CloudFailure("the provider returned an invalid completion")
+        if not choices:
+            continue
+        choice = choices[0]
+        message = choice.get("delta", choice.get("message", {}))
+        if not isinstance(message, dict):
+            raise CloudFailure("the provider returned an invalid message")
+        if (fragments := message.get("tool_calls")) is not None:
+            _merge_tool_chunk(calls, fragments)
+            if fragments:
+                yield "tool_delta", None
+        if (details := message.get("reasoning_details")) is not None:
+            reasoning = _reasoning_details([*reasoning, *_reasoning_details(details)])
+        chunk = message.get("content")
+        if chunk is not None:
+            if not isinstance(chunk, str):
+                raise CloudFailure("the provider returned a non-text message")
+            had_text |= bool(chunk.strip())
+            if chunk:
+                yield "token", chunk
+        if reason := choice.get("finish_reason"):
+            finish_reason = reason
+            if finish_reason not in ("stop", "tool_calls", "function_call"):
+                raise CloudFailure("the provider stopped before completing the turn")
+    if calls:
+        if finish_reason is None or sorted(calls) != list(range(len(calls))):
+            raise CloudFailure("the provider ended before completing its tool calls")
+        completed = [_tool_call(calls[index]) for index in sorted(calls)]
+        if len({call["id"] for call in completed}) != len(completed):
+            raise CloudFailure("the provider repeated a tool call identifier")
+        yield "tool_calls", {"tool_calls": completed, "reasoning_details": reasoning, "model": model}
+    elif finish_reason in ("tool_calls", "function_call") or not had_text or (not ended and finish_reason != "stop"):
+        raise CloudFailure("the provider ended before producing a complete reply")
+
+
+async def _stream_provider(config, messages, temperature, *, pool=None, tools=None) -> AsyncGenerator[Any, None]:
     provider = config["provider"]
     native = provider == "cloudflare"
     payload = {"messages": messages, "stream": True}
@@ -530,6 +690,13 @@ async def _stream_provider(config, messages, temperature, *, pool=None):
         payload["model"] = config["model"]
     if provider == "openrouter" and "context_length" in config:
         payload["provider"] = {"sort": "latency", "max_price": {"prompt": 0, "completion": 0, "request": 0, "image": 0}}
+    if tools is not None:
+        if tools:
+            payload.update(tools=tools, tool_choice="auto")
+        if provider == "openrouter":
+            payload.setdefault("provider", {"max_price": {"prompt": 0, "completion": 0, "request": 0, "image": 0}})
+            if tools:
+                payload["provider"]["require_parameters"] = True
     limit_parameter = "max_completion_tokens" if provider == "groq" else "max_tokens"
     payload[limit_parameter] = _MAX_TOKENS
     try:
@@ -552,7 +719,8 @@ async def _stream_provider(config, messages, temperature, *, pool=None):
                 if not response.is_success:
                     raise _status_failure(response.status_code, model_unavailable=await _model_error(response),
                                           retry_after=response.headers.get("retry-after", ""))
-                async for token in _response_tokens(response, native):
+                parser = _response_tokens(response, native) if tools is None else _response_tool_events(response)
+                async for token in parser:
                     yield token
                 return
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -562,6 +730,205 @@ async def _stream_provider(config, messages, temperature, *, pool=None):
         except httpx.HTTPError:
             raise CloudFailure("its response stream was interrupted") from None
     raise CloudFailure("its HTTPS service could not be reached securely")
+
+
+def has_tool_provider(providers):
+    """Check local configuration without performing network requests."""
+    return any(item["provider"] in _TOOL_PROVIDERS for item in _ordered_providers(providers, "auto"))
+
+
+def _tool_secret(call, redactor):
+    raw = call["function"]["arguments"]
+    if any(redactor.contains(value) for value in (call["id"], raw)):
+        return True
+    try:
+        pending = [json.loads(raw)]
+    except (ValueError, RecursionError):
+        return False  # The tool dispatcher sends an invalid-arguments result without executing it.
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str) and redactor.contains(item):
+            return True
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
+def _public_tool_input(messages, redactor, *, sol_ultra):
+    count_limit = 2048 if sol_ultra else 80
+    byte_limit = 4 * SOL_ULTRA_CONTEXT if sol_ultra else 160_000
+    if not isinstance(messages, (list, tuple)) or not 1 <= len(messages) <= count_limit:
+        return None
+    checked = []
+    remaining: set[str] = set()
+    for item in messages:
+        if not isinstance(item, dict):
+            return None
+        role, content = item.get("role"), item.get("content")
+        if not isinstance(role, str) or (content is not None and (
+                not isinstance(content, str) or "\0" in content or redactor.contains(content))):
+            return None
+        if remaining:
+            identifier = item.get("tool_call_id")
+            if (role != "tool" or not isinstance(content, str) or set(item) != {"role", "content", "tool_call_id"}
+                    or not isinstance(identifier, str) or identifier not in remaining):
+                return None
+            remaining.remove(identifier)
+            checked.append({"role": role, "content": content, "tool_call_id": identifier})
+        elif role == "assistant" and "tool_calls" in item:
+            raw = item["tool_calls"]
+            if (not isinstance(raw, list) or not 1 <= len(raw) <= _MAX_TOOL_CALLS
+                    or set(item) - {"role", "content", "tool_calls", "reasoning_details"}):
+                return None
+            calls = [_tool_call(call) for call in raw]
+            remaining = {call["id"] for call in calls}
+            if len(remaining) != len(calls) or any(_tool_secret(call, redactor) for call in calls):
+                return None
+            message: dict[str, Any] = {"role": role, "content": content, "tool_calls": calls}
+            if "reasoning_details" in item:
+                message["reasoning_details"] = _reasoning_details(item["reasoning_details"])
+            checked.append(message)
+        elif role in _TEXT_ROLES and isinstance(content, str) and set(item) == {"role", "content"}:
+            checked.append({"role": role, "content": content})
+        else:
+            return None
+    if remaining or not any(item["role"] == "user" and item["content"].strip() for item in checked):
+        return None
+    wire = json.dumps(checked, ensure_ascii=False, separators=(",", ":"))
+    try:
+        size = len(wire.encode("utf-8"))
+    except UnicodeError:
+        return None
+    if size > byte_limit or redactor.contains(wire):
+        return None
+    return checked
+
+
+async def _native_candidates(configured, mode, cloud_pool, tools):
+    if mode == "sol-ultra":
+        return await _sol_ultra_candidates(configured, cloud_pool, require_tools=bool(tools))
+    candidates = []
+    for item in configured:
+        model = await asyncio.to_thread(resolve_cloud_model, item)
+        if model:
+            candidates.append({**item, "model": model, "resolved_model": model})
+        if item["provider"] == "openrouter" and model != _SOL_ULTRA_FREE_ROUTER:
+            candidates.append({**item, "model": _SOL_ULTRA_FREE_ROUTER, "resolved_model": _SOL_ULTRA_FREE_ROUTER})
+    return candidates
+
+
+def _pinned_tool_candidate(configured, route):
+    for item in configured:
+        if item["provider"] != route.get("provider") or item["id"] != route.get("connection_id"):
+            continue
+        model = route.get("model")
+        if not isinstance(model, str) or not _MODEL_ID.fullmatch(model) or item["api_key"] in model:
+            return []
+        if item["provider"] == "gemini" and model not in cloud_model_catalog(item, allow_network=False).models:
+            return []
+        return [{**item, "model": model, "resolved_model": model}]
+    return []
+
+
+async def stream_tool_turn(messages, providers, tools, *, mode, private, allow_cloud, temperature=0.6,
+                           secret_values=(), cloud_pool=None, route=None) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+    """Stream one consent-gated turn, keeping continuation requests pinned to their provider."""
+    if private is not False or allow_cloud is not True or not isinstance(mode, str) or mode not in _MODES:
+        raise CloudFailure("cloud tools are unavailable for this conversation")
+    configured = [item for item in _ordered_providers(providers, mode, flagship=cloud_pool is not None)
+                  if item["provider"] in _TOOL_PROVIDERS]
+    redactor = SecretRedactor([*secret_values, *(item["api_key"] for item in configured)])
+    public = _public_tool_input(messages, redactor, sol_ultra=mode == "sol-ultra")
+    if public is None or not configured:
+        raise CloudFailure("no eligible native tool route was available")
+    if route is None and any(item["role"] == "tool" for item in public):
+        raise CloudFailure("the tool result has no matching cloud route")
+    candidates = (_pinned_tool_candidate(configured, route) if route is not None
+                  else await _native_candidates(configured, mode, cloud_pool, tools))
+    names = {definition["function"]["name"] for definition in tools}
+    for candidate in candidates:
+        provider = candidate["provider"]
+        scope = f"{provider}:tools:{candidate['model']}" if provider == "openrouter" else provider
+        if cloud_pool is not None and (cloud_pool.cooling_down(provider) or cloud_pool.cooling_down(scope)):
+            continue
+        selected = {"provider": provider, "label": CLOUD_PRESETS[provider]["label"],
+                    "model": candidate["model"], "connection_id": candidate["id"]}
+        context_length = candidate.get("context_length")
+        request = public
+        if type(context_length) is int and route is None:
+            request = _fit_sol_context(public, context_length)
+            if request is None:
+                continue
+            selected["context_length"] = context_length
+        elif route is not None and type(route.get("context_length")) is int:
+            selected["context_length"] = route["context_length"]
+        filtered = SafeStream(redactor)
+        text = []
+        prefix = ""
+        batch = None
+        first = True
+        exposed = False
+        try:
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            target = SOL_ULTRA_FIRST_TOKEN_TIMEOUT if mode == "sol-ultra" else _PROVIDER_TIMEOUT
+            async with asyncio.timeout(target) as deadline, aclosing(_stream_provider(
+                    candidate, request, float(max(0.0, min(1.0, temperature))), pool=cloud_pool, tools=tools)) as stream:
+                async for kind, data in stream:
+                    if first and (kind == "tool_delta" or (kind == "token" and data.strip())):
+                        first = False
+                        deadline.reschedule(started + _PROVIDER_TIMEOUT)
+                        _record_latency(candidate["id"], loop.time() - started)
+                    if kind == "tool_calls":
+                        batch = data
+                    elif kind == "token" and (piece := filtered.push(data)):
+                        if not exposed:
+                            if not piece.strip():
+                                prefix = (prefix + piece)[-1024:]
+                                continue
+                            yield "route", selected
+                            exposed = True
+                            piece = prefix + piece
+                        text.append(piece)
+                        yield "token", {"content": piece}
+            if remainder := filtered.finish():
+                if len(remainder) >= 8 and any(secret.startswith(remainder) for secret in redactor.values):
+                    remainder = "[redacted]"
+                if not exposed and remainder.strip():
+                    yield "route", selected
+                    exposed = True
+                    remainder = prefix + remainder
+                if exposed:
+                    text.append(remainder)
+                    yield "token", {"content": remainder}
+            if batch is not None:
+                calls = batch["tool_calls"]
+                if any(call["function"]["name"] not in names or _tool_secret(call, redactor) for call in calls):
+                    raise CloudFailure("the provider proposed an unsupported or credential-bearing tool call")
+                # Preserve the model that produced the tool call. The continuation retains the hard $0 price cap.
+                actual = batch["model"]
+                if (provider == "openrouter" and selected["model"] == _SOL_ULTRA_FREE_ROUTER and actual
+                        and not redactor.contains(actual)):
+                    selected = {**selected, "model": actual}
+                assistant: dict[str, Any] = {"role": "assistant", "content": "".join(text) or None, "tool_calls": calls}
+                if provider == "openrouter" and batch["reasoning_details"]:
+                    assistant["reasoning_details"] = batch["reasoning_details"]
+                if not exposed:
+                    yield "route", selected
+                yield "tool_calls", {"message": assistant}
+            elif not exposed:
+                raise CloudFailure("the provider returned no visible reply")
+            yield "done", selected
+            return
+        except (CloudFailure, httpx.HTTPError, OSError) as exc:
+            if exposed:
+                raise CloudFailure("the cloud provider could not finish the reply", partial=True) from None
+            if isinstance(exc, CloudFailure) and exc.cooldown and cloud_pool is not None:
+                cloud_pool.defer(provider if exc.status == 402 else scope, exc.cooldown)
+    raise CloudFailure("no eligible native tool route returned a response")
 
 
 async def stream_cascade(messages, providers, local_stream, *, mode, private, allow_cloud, temperature=0.6,

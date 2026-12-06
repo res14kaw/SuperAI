@@ -1,6 +1,7 @@
 const DIALOG_TITLE = 'Create Custom Agent';
 
-export function createCustomAgentBuilder({ api, byId, button, element, field, formWithAction, openDialog }) {
+export function createCustomAgentBuilder({ api, byId, button, element, field, formWithAction, openDialog,
+  getSelectedAgent, selectAgent }) {
   function formFor(agent, tools, save) {
     const name = element('input', { value: agent?.name || '', required: true, maxLength: 60, type: 'text' });
     const instructions = element('textarea', { value: agent?.instructions || '', required: true, maxLength: 6000, rows: 6 });
@@ -11,14 +12,14 @@ export function createCustomAgentBuilder({ api, byId, button, element, field, fo
       return { input, row: element('label', { className: 'hub-toggle' }, input, label) };
     });
     const fields = [field('Agent Name', name), field('Instructions / Persona', instructions),
-      field('Trigger Keywords', keywordList, 'Separate keywords or phrases with commas. A maximum of 12 are allowed.'),
+      field('Profile keywords', keywordList, 'Saved profile metadata. Separate up to 12 keywords with commas.'),
       element('fieldset', { className: 'custom-agent-tools' }, element('legend', { textContent: 'Allowed Tools' }),
         ...choices.map(({ row }) => row)),
-      element('label', { className: 'hub-toggle' }, enabled, 'Enable keyword matching')];
+      element('label', { className: 'hub-toggle' }, enabled, 'Enable this agent')];
     return formWithAction(fields, agent ? 'Save changes' : 'Create agent', async () => {
       const keywords = [...new Map(keywordList.value.split(/[,\n]/).map((item) => item.trim()).filter(Boolean)
         .map((item) => [item.toLowerCase(), item])).values()];
-      if (!keywords.length) throw new Error('Enter at least one trigger keyword.');
+      if (!keywords.length) throw new Error('Enter at least one profile keyword.');
       if (keywords.length > 12 || keywords.some((item) => item.length > 50)) throw new Error('Use up to 12 keywords of 50 characters each.');
       const body = { name: name.value.trim(), instructions: instructions.value.trim(), keywords,
         tools: choices.filter(({ input }) => input.checked).map(({ input }) => input.value), enabled: enabled.checked };
@@ -50,6 +51,7 @@ export function createCustomAgentBuilder({ api, byId, button, element, field, fo
         const saved = await api(route, { method: editing ? 'PATCH' : 'POST', body });
         if (!form.isConnected || !byId('dialog').open) return;
         const next = editing ? agents.map((agent) => agent.id === saved.id ? saved : agent) : [...agents, saved];
+        if (getSelectedAgent()?.id === saved.id) selectAgent(saved.enabled ? saved : null);
         render(next, tools, saved, `Saved ${saved.name}.`);
       } finally {
         for (const control of controls) control.disabled = false;
@@ -57,7 +59,17 @@ export function createCustomAgentBuilder({ api, byId, button, element, field, fo
     });
     const body = element('section', { className: 'custom-agent-form' },
       element('h3', { textContent: editing ? editing.name : 'New agent' }),
-      element('p', { className: 'dialog-note', textContent: 'Keywords match new messages. Tools run only in Agent Mode.' }));
+      element('p', { className: 'dialog-note', textContent: 'Select an enabled agent to use it for your next chat message.' }));
+    if (editing?.enabled) {
+      const selected = getSelectedAgent()?.id === editing.id;
+      const use = button(selected ? 'Cancel next use' : 'Use for next message', 'button');
+      use.addEventListener('click', () => {
+        selectAgent(selected ? null : editing);
+        byId('dialog').close();
+        byId('message').focus();
+      });
+      body.append(element('div', { className: 'form-actions' }, use));
+    }
     if (feedback) body.append(element('p', { className: 'hub-feedback', role: 'status', textContent: feedback }));
     body.append(form);
     openDialog(DIALOG_TITLE, [element('div', { className: 'custom-agent-layout' }, list, body)], 'custom-agent-dialog');

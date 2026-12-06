@@ -18,7 +18,8 @@ const solUltraLabel = '⚡ Sol-Ultra (1M Free)';
 const state = {
   status: {}, settings: { mode: 'safe', routing_mode: solUltraMode, num_ctx: 8192, temperature: .6 },
   threads: [], projects: [], thread: null, documents: [], messages: [], artifacts: [], web: false, research: false, agent: false, urls: [],
-  generation: null, uploads: 0, speaking: false, stopListening: null, historyUnlockAvailable: false
+  generation: null, uploads: 0, speaking: false, stopListening: null, historyUnlockAvailable: false,
+  nextCustomAgent: null
 };
 const routeModes = {
   [solUltraMode]: {
@@ -628,7 +629,8 @@ function renderRoute(target, route, fallback = '', quarantine = '') {
     target.append(note);
   };
   target.replaceChildren();
-  if (route) {
+  const showRouting = !route?.quiet || route.privacy_lock;
+  if (route && showRouting) {
     const name = route.label || route.provider || 'Inference';
     const label = [name, route.model].filter(Boolean).join(' · ');
     const badge = element('span', { className: route.privacy_lock ? 'route-result private' : 'route-result' },
@@ -639,7 +641,7 @@ function renderRoute(target, route, fallback = '', quarantine = '') {
     target.append(badge);
     addNote(route.privacy_lock ? 'Private context' : 'Routing details', [route.reason, context].filter(Boolean).join(' '));
   }
-  addNote('Fallback', [...new Set([route?.fallback_reason, fallback].filter(Boolean))].join('\n'), 'route-fallback');
+  if (showRouting) addNote('Fallback', [...new Set([route?.fallback_reason, fallback].filter(Boolean))].join('\n'), 'route-fallback');
   addNote('Quarantined content', quarantine || route?.quarantine_notice, 'route-quarantine');
   target.hidden = !target.childElementCount;
 }
@@ -780,7 +782,7 @@ function createReplyTimeline() {
     const step = event?.step;
     const detail = typeof event?.detail === 'string' ? event.detail.trim().slice(0, 320) : '';
     if (typeof step !== 'string' || !step || step.length > 80 || !detail) return;
-    if (live.hidden) start();
+    if (node.hidden || live.hidden) start();
     const phase = event.state === 'failed' || event.state === 'waiting' ? event.state : 'active';
     if (phase === 'failed' && current && (current.step === step || current.step === 'writing-reply')) {
       current.label.textContent = detail;
@@ -805,7 +807,6 @@ function createReplyTimeline() {
 
   return {
     node,
-    start,
     record,
     failCurrent() {
       if (!current) return;
@@ -1019,7 +1020,7 @@ async function sendMessage(event) {
   const input = byId('message');
   const content = input.value.trim();
   if (!content) return;
-  return generateReply({ content, input });
+  return generateReply({ content, input, customAgentId: state.nextCustomAgent?.id });
 }
 
 async function continueReply(message, view) {
@@ -1053,7 +1054,7 @@ async function readInterruptedReply(threadId, previousCount, resumeId, previousC
 }
 
 async function generateReply({ content = '', input, interrupted, view, resumeId, snapScreen = false,
-  plainReply = false, systemAgent, voice = false, signal } = {}) {
+  plainReply = false, systemAgent, customAgentId, voice = false, signal } = {}) {
   if (signal?.aborted) return '';
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -1078,6 +1079,9 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
   let quarantine = '';
   let liveReply;
   let writing = false;
+  let native = false;
+  let toolActive = false;
+  let toolWorkbench = false;
   try {
     thread = await ensureThread();
     if (controller.signal.aborted) return;
@@ -1092,12 +1096,13 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
     } else {
       assistant.recovery.hidden = true;
     }
-    assistant.timeline.start();
     function openLiveReply() {
       return createStreamingReply(assistant.markdown, assistant.key, {
         initial: previousContent,
         render: (target, text) => renderMarkdown(target, text, true, shownSources),
-        updateArtifacts: workbench.updateStreamingArtifacts,
+        updateArtifacts(artifacts) {
+          if (!toolWorkbench) workbench.updateStreamingArtifacts(artifacts);
+        },
         follow: scrollToLatest
       });
     }
@@ -1107,6 +1112,10 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
     if (snapScreen) body.snap_screen = true;
     if (plainReply || voice) body.plain_reply = true;
     if (systemAgent) Object.assign(body, { agent: true, system_agent: systemAgent });
+    if (customAgentId) {
+      Object.assign(body, { agent: true, custom_agent_id: customAgentId });
+      if (state.nextCustomAgent?.id === customAgentId) selectCustomAgent(null);
+    }
     const model = byId('chat-model').value;
     if (model) body.model = model;
     if (!voice && !interrupted && !snapScreen && state.web) {
@@ -1126,20 +1135,29 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
     }
     const path = interrupted ? `/threads/${thread.id}/messages/${resumeId}/continue` : `/threads/${thread.id}/chat`;
     await stream(path, interrupted ? undefined : body, (type, data) => {
-      if (type === 'status') {
+      if (type === 'execution_mode' && data.mode === 'native') {
+        native = true;
+      } else if (type === 'status') {
+        if (native && (typeof data.step !== 'string' || !data.step.startsWith('native-tool:'))) return;
+        if (native) toolActive = true;
         assistant.timeline.record(data);
         scrollToLatest();
       } else if (type === 'token') {
-        if (!writing && typeof data.content === 'string' && data.content.trim()) {
-          writing = true;
-          assistant.timeline.record({ step: 'writing-reply', detail: 'Writing reply\u2026' });
+        if (typeof data.content === 'string' && data.content.trim()) {
+          if (native && toolActive) {
+            toolActive = false;
+            assistant.timeline.finish('completed');
+          } else if (!native && !writing) {
+            writing = true;
+            assistant.timeline.record({ step: 'writing-reply', detail: 'Writing reply\u2026' });
+          }
         }
         total += data.content || '';
         liveReply.append(data.content);
       } else if (type === 'studio') {
         const openStudio = button('Open Studio');
         openStudio.addEventListener('click', () => studio.open(data.kind, {
-          brief: content,
+          brief: typeof data.brief === 'string' ? data.brief : content,
           onJobEvent: (type, jobEvent) => {
             if (!assistant.row.isConnected || state.generation === controller) return;
             if (type === 'status') {
@@ -1152,6 +1170,31 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
           }
         }));
         assistant.captures.append(openStudio);
+        assistant.captures.hidden = false;
+      } else if (type === 'studio_job' && /^[a-f0-9]{32}$/.test(data.id)) {
+        toolWorkbench = true;
+        workbench.clearStreamingArtifacts();
+        if (toolActive) {
+          toolActive = false;
+          assistant.timeline.finish('completed');
+        }
+        const status = element('span', { className: 'studio-status', role: 'status', textContent: 'Preparing the Studio job…' });
+        assistant.captures.append(status);
+        assistant.captures.hidden = false;
+        studio.watch(data.id, status, (event, job) => {
+          if (event !== 'result') return;
+          if (!assistant.row.isConnected) return false;
+          if (job.state === 'done') {
+            const result = button('Open Studio result');
+            result.addEventListener('click', () => studio.showResult(job));
+            status.replaceWith(result);
+          }
+          return true;
+        });
+      } else if (type === 'workbench' && ['file', 'files', 'diff', '3d', 'terminal'].includes(data.view)) {
+        toolWorkbench = true;
+        workbench.clearStreamingArtifacts();
+        workbench.openToolView(data).catch(report);
       } else if (type === 'sources') {
         shownSources = data.sources || [];
         renderSources(assistant.sources, shownSources);
@@ -1163,7 +1206,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
         } else appendCapture(assistant.captures, data);
         scrollToLatest();
       } else if (type === 'route') {
-        route = data;
+        route = native ? { ...data, quiet: true } : data;
         updateThreadPrivacy(thread.id, data);
         renderRoute(assistant.routing, route, fallback, quarantine);
       } else if (type === 'privacy') {
@@ -1185,11 +1228,14 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
         renderResearch(assistant.research, data);
       } else if (type === 'approval' || type === 'approval_required') {
         if (typeof data.id === 'string' && data.id) {
+          if (native) toolActive = true;
           assistant.timeline.record({ step: 'approval', detail: 'Waiting for your approval\u2026', state: 'waiting' });
         }
         showApproval(data, type === 'approval_required');
       } else if (['plan', 'stage', 'tool'].includes(type)) {
-        recordActivity(assistant.activity, type, data);
+        if (native) {
+          if (type === 'tool') workbench.noteTool(data, false);
+        } else recordActivity(assistant.activity, type, data);
         scrollToLatest();
       } else if (type === 'warning') {
         if (route && route.provider !== 'ollama' && route.provider !== 'local' && data.message) {
@@ -1201,7 +1247,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
           persisted = data.message;
           total = data.message.content ?? total;
           shownSources = data.message.sources ?? shownSources;
-          route = data.message.route || route;
+          if (data.message.route) route = native ? { ...data.message.route, quiet: true } : data.message.route;
         }
         complete = true;
         assistant.timeline.finish('completed');
@@ -1243,7 +1289,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
         userView.row.remove();
         assistant.row.remove();
         showConversation();
-        if (!voice && !input.value) input.value = content;
+        if (!voice && input && !input.value) input.value = content;
       } else {
         const localContent = !complete && persisted?.content === previousContent && total.length > previousContent.length
           ? total : (persisted?.content ?? total);
@@ -1263,7 +1309,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
         if (!message.interrupted) {
           const { artifacts } = result;
           addMessageArtifacts(assistant.artifacts, artifacts);
-          if (artifacts.length) workbench.openArtifact(artifacts.find(({ extension }) => extension === 'html')?.key || artifacts[0].key);
+          if (artifacts.length && !toolWorkbench) workbench.openArtifact(artifacts.find(({ extension }) => extension === 'html')?.key || artifacts[0].key);
           if (!voice && state.speaking) readAloud(localContent, state.status.voice?.tts).catch(report);
         }
       }
@@ -1757,7 +1803,16 @@ function newChat() {
 }
 
 const connectionsHub = createConnectionsHub({ api, byId, button, element, field, icon, openDialog, formWithAction });
-const customAgents = createCustomAgentBuilder({ api, byId, button, element, field, openDialog, formWithAction });
+
+function selectCustomAgent(agent) {
+  state.nextCustomAgent = agent;
+  const badge = byId('active-custom-agent');
+  badge.hidden = !agent;
+  badge.textContent = agent ? `${agent.name} · next message` : '';
+}
+
+const customAgents = createCustomAgentBuilder({ api, byId, button, element, field, openDialog, formWithAction,
+  getSelectedAgent: () => state.nextCustomAgent, selectAgent: selectCustomAgent });
 const upgradeScout = createUpgradeScout({ api, byId, button, element, openDialog,
   refreshModel: (model) => {
     state.settings.model = model;

@@ -56,6 +56,12 @@ class AgentProfile(AgentFields):
     starter: StrictBool = False
 
 
+def profile_actions(profile: AgentProfile) -> frozenset[str]:
+    options = {"workspace_list": "list", "workspace_read": "read", "workspace_write": "write",
+               "get_repo_map": "get_repo_map", "search_symbols": "search_symbols", "mcp_docs": "extension"}
+    return frozenset({"respond", *(options[name] for name in profile.tools)})
+
+
 _STARTERS = (
     AgentProfile(id="starter-code-reviewer", name="Code Reviewer & Refactorer",
                  instructions="Review code for correctness, maintainability and regressions. Start with concrete findings. Use the symbol index to locate relevant definitions and propose small changes.",

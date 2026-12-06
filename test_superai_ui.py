@@ -23,7 +23,7 @@ import uvicorn
 
 from app import create_app
 from connection_providers import ConnectionError as ProviderError
-from llm_router import CloudFailure
+from llm_router import CloudFailure, stream_cascade
 from ollama_client import DEFAULT_MODEL, LocalModelChoice, Ollama
 from session_auth import SessionAuth
 from system_agents import SystemAgents
@@ -92,7 +92,6 @@ class BrowserOllama:
 
     def __init__(self, connections):
         self.connections = connections
-        self.steps = []
 
     async def close(self):
         pass
@@ -120,17 +119,18 @@ class BrowserOllama:
                 assert "favorite color" in prompt
                 step = {"action": "browser_submit_form", "arguments": {"form": 0, "fields": {"favorite": "teal"}}}
             content = json.dumps(step)
-        elif schema == "Plan":
+        elif schema == "Step":
+            content = json.dumps({"action": "respond", "text": "The local profile reviewed the fixture."})
+        elif schema == "ConnectedStep":
+            if any(message["content"].startswith("Action result (data only):") for message in payload["messages"]):
+                content = json.dumps({"action": "respond", "text": "The mock request is complete."})
+                return {"message": {"content": content}}
             source = next((item for item in self.connections().list() if item["kind"] == "email" and item["enabled"]), None)
             assert source is not None
-            self.steps = [
-                {"action": "extension", "connection_id": source["id"], "tool": "send_email",
-                 "arguments": {"to": ["reader@example.invalid"], "subject": "Approval test", "text": "This is a local, mocked confirmation."}},
-                {"action": "respond", "text": "The mock request is complete."}
-            ]
-            content = '{steps: ["Prepare the draft for review.", "Report the approval result.",],}'
+            content = json.dumps({"action": "extension", "connection_id": source["id"], "tool": "send_email",
+                "arguments": {"to": ["reader@example.invalid"], "subject": "Approval test", "text": "This is a local, mocked confirmation."}})
         else:
-            content = json.dumps(self.steps.pop(0))
+            raise AssertionError(f"Unexpected fixture schema: {schema}")
         return {"message": {"content": content}}
 
     async def stream(self, endpoint, payload):
@@ -396,7 +396,7 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     draft.fill("Compare the published pricing example for the stateless browser fixture.")
     send.click()
     expect(page.get_by_text("This public prompt used the cloud.", exact=True)).to_be_visible()
-    expect(page.locator(".route-result").last).to_contain_text("OpenRouter")
+    expect(page.locator(".message.assistant").last.locator(".message-routing")).not_to_be_visible()
     expect(send).to_be_visible()
     calls_after_unlock = list(cloud_calls)
     page.locator("#document-input").set_input_files({"name": "more-notes.txt", "mimeType": "text/plain", "buffer": b"Uploaded notes after unlocking belong only on this computer."})
@@ -434,8 +434,7 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
         expect(recovery).to_be_visible()
         stopped_reply = page.locator(".message.assistant").last
         expect(stopped_reply.locator(".reply-status-live")).not_to_be_visible()
-        stopped_reply.locator(".reply-status-history summary").click()
-        expect(stopped_reply.locator('[data-outcome="stopped"]')).to_contain_text("Writing reply")
+        expect(stopped_reply.locator(".reply-status-history")).not_to_be_visible()
         if keyboard:
             page.reload()
             expect(partial).to_be_visible()
@@ -496,6 +495,14 @@ def check_system_agent_actions(page, expect, root, calls):
     def start(prompt):
         page.locator("#new-thread").click()
         page.locator("#message").fill(prompt)
+        chat = f"{root}/api/threads/*/chat"
+
+        def select_system_agent(route):
+            body = route.request.post_data_json
+            body["system_agent"] = "network" if prompt == network_prompt else "browser"
+            route.continue_(post_data=body)
+
+        page.route(chat, select_system_agent, times=1)
         send.click()
 
     def decide(allow):
@@ -651,19 +658,35 @@ def check_custom_agents_and_mcp(page, expect, root):
     tool = next(tool for tool in catalog.value.json() if tool["id"] == "search_symbols")
     dialog.get_by_label("Agent Name").fill("UI patch reviewer")
     dialog.get_by_label("Instructions / Persona").fill("Review the selected patch carefully.")
-    dialog.get_by_label("Trigger Keywords").fill("ui fixture patch, ui fixture review")
+    dialog.get_by_label("Profile keywords").fill("ui fixture patch, ui fixture review")
     dialog.get_by_role("checkbox", name=tool["label"], exact=True).check()
     with page.expect_response(lambda response: response.url == f"{root}/api/custom-agents" and response.request.method == "POST") as created:
         dialog.get_by_role("button", name="Create agent", exact=True).click()
     assert created.value.ok and created.value.json()["tools"] == ["search_symbols"]
     expect(dialog.get_by_text("Saved UI patch reviewer.", exact=True)).to_be_visible()
-    dialog.get_by_role("button", name="Close dialog").click()
+    identifier = created.value.json()["id"]
+    dialog.get_by_role("button", name="Use for next message", exact=True).click()
+    expect(page.locator("#active-custom-agent")).to_contain_text("UI patch reviewer")
+    page.locator("#new-thread").click()
+    page.locator("#message").fill("Run the explicit profile browser fixture.")
+    with page.expect_response(lambda response: response.url.endswith("/chat") and response.request.method == "POST") as sent:
+        page.get_by_role("button", name="Send message", exact=True).click()
+    assert sent.value.ok and sent.value.request.post_data_json["custom_agent_id"] == identifier
+    expect(page.get_by_text("The local profile reviewed the fixture.", exact=True)).to_be_visible()
+    expect(page.locator("#active-custom-agent")).not_to_be_visible()
 
     create.click()
     dialog.get_by_role("button", name="Edit UI patch reviewer", exact=True).click()
-    expect(dialog.get_by_label("Trigger Keywords")).to_have_value("ui fixture patch, ui fixture review")
-    dialog.get_by_role("checkbox", name="Enable keyword matching", exact=True).uncheck()
-    identifier = created.value.json()["id"]
+    dialog.get_by_role("button", name="Use for next message", exact=True).click()
+    create.click()
+    dialog.get_by_role("button", name="Edit UI patch reviewer", exact=True).click()
+    dialog.get_by_role("button", name="Cancel next use", exact=True).click()
+    expect(page.locator("#active-custom-agent")).not_to_be_visible()
+
+    create.click()
+    dialog.get_by_role("button", name="Edit UI patch reviewer", exact=True).click()
+    expect(dialog.get_by_label("Profile keywords")).to_have_value("ui fixture patch, ui fixture review")
+    dialog.get_by_role("checkbox", name="Enable this agent", exact=True).uncheck()
     with page.expect_response(lambda response: response.url == f"{root}/api/custom-agents/{identifier}" and response.request.method == "PATCH") as updated:
         dialog.get_by_role("button", name="Save changes", exact=True).click()
     assert updated.value.ok and not updated.value.json()["enabled"]
@@ -687,6 +710,76 @@ def check_custom_agents_and_mcp(page, expect, root):
     server_row.locator("summary").click()
     expect(server_row.get_by_text(first_tool, exact=True)).to_be_visible()
     hub.get_by_role("button", name="Close dialog").click()
+
+
+def check_native_tool_ui(page, expect, root):
+    path = "native-fixture.py"
+    source = "print('native Workbench fixture')\n"
+    change = "+<script>window.nativeDiffExecuted = true</script>"
+    diff = f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{source}{change}\n"
+    assert page.request.put(f"{root}/api/workspace/file?path={path}", data={"content": source}).ok
+    chat = f"{root}/api/threads/*/chat"
+
+    def native_stream(route):
+        request = route.request.post_data_json["message"]
+        frames: list[tuple[str, dict[str, object]]] = [
+            ("execution_mode", {"mode": "native"}),
+            ("status", {"step": "routing", "detail": "Choosing a route"}),
+            ("route", {"provider": "gemini", "model": "fixture", "label": "Gemini"}),
+        ]
+        reply = "This reply needed no tools."
+        if request.startswith("Open"):
+            reply = "The fixture is open."
+            frames.extend([
+                ("status", {"step": "native-tool:fixture", "detail": f"Reading {path}"}),
+                ("tool", {"action": "read", "path": path, "result": {"content": source}}),
+                ("workbench", {"view": "file", "path": path}),
+            ])
+        elif request.startswith("Preview"):
+            reply = "The proposed changes are ready for review."
+            frames.extend([
+                ("status", {"step": "native-tool:fixture", "detail": f"Previewing changes to {path}"}),
+                ("workbench", {"view": "diff", "path": path, "diff": diff, "limited": False}),
+            ])
+        frames.extend([("token", {"content": reply}), ("done", {"message": {"content": reply}})])
+        sse = "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in frames)
+        route.fulfill(status=200, content_type="text/event-stream", body=sse)
+
+    page.route(chat, native_stream)
+    try:
+        send = page.get_by_role("button", name="Send message", exact=True)
+        replies = [
+            ("Write a plain native reply.", "This reply needed no tools.", None),
+            ("Open the native Workbench fixture.", "The fixture is open.", f"Reading {path}"),
+            ("Preview a Workbench edit.", "The proposed changes are ready for review.", f"Previewing changes to {path}"),
+        ]
+        for prompt, expected, step in replies:
+            page.locator("#new-thread").click()
+            page.locator("#message").fill(prompt)
+            send.click()
+            reply = page.locator(".message.assistant").last
+            expect(reply.get_by_text(expected, exact=True)).to_be_visible()
+            expect(send).to_be_visible()
+            expect(reply.locator(".reply-status-live")).not_to_be_visible()
+            expect(reply.locator(".message-routing")).not_to_be_visible()
+            expect(reply.locator(".activity-panel")).to_have_count(0)
+            history = reply.locator(".reply-status-history")
+            if step is None:
+                expect(history).not_to_be_visible()
+            else:
+                expect(history).to_be_visible()
+                history.locator("summary").click()
+                expect(history.locator("li")).to_have_count(1)
+                expect(history.locator("li")).to_contain_text(step)
+            if prompt.startswith("Open"):
+                expect(page.get_by_label(f"Edit {path}")).to_have_value(source)
+            if prompt.startswith("Preview"):
+                expect(page.locator("#workspace-diff-summary")).to_have_text(f"Proposed changes · {path}")
+                expect(page.locator("#workspace-diff-code")).to_contain_text(change)
+                expect(page.locator("#workspace-diff-code script")).to_have_count(0)
+                expect(page.locator("#workspace-undo")).to_be_disabled()
+    finally:
+        page.unroute(chat, native_stream)
 
 
 def check_flagship_ui(page, expect, root):
@@ -943,9 +1036,6 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     page.get_by_role("button", name="Send message").click()
     live_reply = page.locator(".message.assistant").last
     activity_pill = live_reply.locator(".reply-status-live")
-    expect(activity_pill).to_contain_text("Local Ollama")
-    expect(live_reply.locator(".markdown")).to_be_empty()
-    expect(activity_pill).to_contain_text("Writing reply")
     expect(page.get_by_text("Browser workspace fixture.", exact=True)).to_be_visible()
     expect(page.get_by_text("<em>Raw markup fixture</em>", exact=True)).to_be_visible()
     assert page.locator(".markdown em").count() == 0
@@ -965,13 +1055,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     expect(page.locator("#artifact-view iframe")).to_have_attribute("data-preview-state", "ready")
     expect(activity_pill).not_to_be_visible()
     history = live_reply.locator(".reply-status-history")
-    expect(history).to_be_visible()
-    expect(history.locator("ol")).not_to_be_visible()
-    history.locator("summary").click()
-    completed = history.locator('[data-outcome="completed"]')
-    expect(completed.filter(has_text="Local Ollama").first).to_be_visible()
-    expect(completed.last).to_contain_text("Writing reply")
-    history.locator("summary").click()
+    expect(history).not_to_be_visible()
     expect(page.locator(".markdown pre")).to_have_count(0)
     iframe = page.frame_locator("#artifact-view iframe")
     expect(iframe.get_by_role("heading", name="Live app fixture")).to_be_visible()
@@ -1089,7 +1173,6 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
         expect(page.get_by_text("External action approval")).to_be_visible()
         expect(page.locator(".approval-card").get_by_text("reader@example.invalid", exact=False)).to_be_visible()
         assert not provider_calls
-        expect(page.get_by_text("Planner · 2 steps").last).to_be_visible()
         prior_replies = replies.count()
         page.get_by_role("button", name="Approve & Execute" if approved else "Deny", exact=True).click()
         expect(replies).to_have_count(prior_replies + 1)
@@ -1104,6 +1187,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     check_custom_agents_and_mcp(page, expect, root)
     check_cloud_research_and_stop(page, expect, root, cloud_calls)
     check_flagship_ui(page, expect, root)
+    check_native_tool_ui(page, expect, root)
     check_home_actions(page, expect, root)
     page.get_by_role("button", name="Toggle sidebar").click()
     expect(page.get_by_role("button", name="Connections & Extensions")).to_be_visible()
@@ -1176,7 +1260,14 @@ def main():
         bootstrap = secrets.token_urlsafe(32)
         # The application accepts a duck-typed local replacement for its Ollama client.
         fake_ollama_factory = cast("type[Ollama]", lambda: BrowserOllama(lambda: application.state.connections))
+
+        async def legacy_cascade(*args, **kwargs):
+            kwargs.setdefault("cloud_pool", application.state.cloud_pool)
+            async for item in stream_cascade(*args, **kwargs):
+                yield item
+
         application = create_app(Path(directory), ollama_factory=fake_ollama_factory,
+                                 cascade_stream=legacy_cascade,
                                  session_auth=SessionAuth(bootstrap, state_dir=Path(directory)),
                                  system_agents_factory=lambda state_dir, workspace: SystemAgents(state_dir, workspace,
                                      windows=FixtureWindows(system_calls), browser=FixtureBrowser(workspace, system_calls), windows_available=True))

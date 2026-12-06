@@ -68,6 +68,7 @@ export function createWorkbench(deps) {
   let currentFile = null;
   let lastFileRequest = 0;
   let reviewedEdit = null;
+  let toolDiff = null;
   let wholeWorkspaceDiff = false;
   let streamedArtifacts = [];
   let beforeStreaming = null;
@@ -162,6 +163,7 @@ export function createWorkbench(deps) {
     byId('terminal-actions').replaceChildren();
     byId('terminal-actions').hidden = true;
     reviewedEdit = null;
+    toolDiff = null;
     streamedArtifacts = [];
     beforeStreaming = null;
     followStreaming = false;
@@ -324,6 +326,35 @@ export function createWorkbench(deps) {
     selectTab('source');
   }
 
+  async function openToolView({ view, path, diff, limited, design }) {
+    if (!['file', 'files', 'diff', '3d', 'terminal'].includes(view)) return;
+    if (path != null && (typeof path !== 'string' || !path || path.length > 512)) return;
+    if (view === 'file' && !path) return;
+    const preview = view === 'diff' && typeof diff === 'string' ? { path, diff, limited: Boolean(limited) } : null;
+    const request = ++lastFileRequest;
+    followStreaming = false;
+    if (path && !preview && (view === 'file' || view === 'diff')) {
+      const serial = renderSerial;
+      const loaded = await readFile({ path });
+      if (request !== lastFileRequest || serial !== renderSerial) return;
+      currentFile = loaded;
+      selected = loaded.key;
+    }
+    if (view === 'files') {
+      filesLoaded = false;
+      fileError = '';
+    }
+    if (view === '3d' && design) {
+      if (viewer) viewer.dispose();
+      viewer = null;
+      viewerDesign = { width: design.width, depth: design.depth, floors: design.floors, obj: null };
+    }
+    toolDiff = preview;
+    wholeWorkspaceDiff = view === 'diff' && !path;
+    tab = view === 'file' ? 'source' : view;
+    setOpen(true);
+  }
+
   function renderDiffLines(diff, body = byId('workspace-diff-code')) {
     const lines = diff.split(/\r?\n/);
     if (lines.at(-1) === '') lines.pop();
@@ -461,6 +492,15 @@ export function createWorkbench(deps) {
     const draft = file && artifact.dirty;
     reviewedEdit = null;
     undo.disabled = true;
+    if (toolDiff) {
+      const title = toolDiff.path ? `Proposed changes · ${toolDiff.path}` : 'Proposed changes';
+      const detail = toolDiff.limited ? 'The change is too large or includes binary data.' : !toolDiff.diff ? 'There are no text differences.' : '';
+      summary.textContent = [title, detail].filter(Boolean).join(' · ');
+      switchScope.hidden = false;
+      switchScope.textContent = 'Saved workspace edits';
+      renderDiffLines(toolDiff.diff);
+      return;
+    }
     renderDiffLines('');
     switchScope.hidden = !artifact?.path;
     switchScope.textContent = wholeWorkspaceDiff ? 'Selected file' : 'Latest workspace edit';
@@ -652,7 +692,7 @@ export function createWorkbench(deps) {
     }
   }
 
-  function noteTool(event) {
+  function noteTool(event, revealFiles = true) {
     const action = String(event.action || '');
     const output = event.result;
     if (/^(?:run|execute)(?:_|$)/i.test(action) || typeof output?.stdout === 'string' || typeof output?.stderr === 'string') {
@@ -661,8 +701,10 @@ export function createWorkbench(deps) {
     if (/^(?:write|delete|edit)(?:_|$)/i.test(action) && event.path && !output?.error) {
       filesLoaded = false;
       fileError = '';
-      if (!open) tab = 'files';
-      if (!open || tab === 'files') setOpen(true);
+      if (revealFiles) {
+        if (!open) tab = 'files';
+        if (!open || tab === 'files') setOpen(true);
+      }
     }
   }
 
@@ -890,11 +932,13 @@ export function createWorkbench(deps) {
       render();
     });
     for (const toggle of document.querySelectorAll('[data-workbench-tab]')) toggle.addEventListener('click', () => {
+      toolDiff = null;
       wholeWorkspaceDiff = false;
       selectTab(toggle.dataset.workbenchTab);
     });
     byId('workspace-diff-scope').addEventListener('click', () => {
-      wholeWorkspaceDiff = !wholeWorkspaceDiff;
+      wholeWorkspaceDiff = Boolean(toolDiff) || !wholeWorkspaceDiff;
+      toolDiff = null;
       render();
     });
     byId('workspace-undo').addEventListener('click', undoEdit);
@@ -917,7 +961,7 @@ export function createWorkbench(deps) {
   }
 
   return {
-    bind, reset, openArtifact, openMedia, noteTool, updateStreamingArtifacts, clearStreamingArtifacts,
+    bind, reset, openArtifact, openMedia, openToolView, noteTool, updateStreamingArtifacts, clearStreamingArtifacts,
     open3D: () => { tab = '3d'; setOpen(true); },
     isRunning: () => busy || aiderBusy,
     noteStop: (count) => pushOutput(`Stopped ${count} workspace ${count === 1 ? 'process' : 'processes'}.`)

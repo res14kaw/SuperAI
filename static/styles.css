@@ -180,10 +180,11 @@ svg, img { display: block; }
 .model-select select { appearance: none; width: 100%; min-width: 0; text-overflow: ellipsis; border: 1px solid var(--line); color: inherit; padding: 7px 22px 7px 9px; border-radius: 9px; background: var(--sidebar); font-size: 13px; }
 .model-select .icon { pointer-events: none; position: absolute; right: 6px; width: 12px; height: 12px; }
 .active-composer-tools, .active-composer-tools > span { display: none; }
-.composer:has(#web-toggle[aria-pressed="true"], #research-toggle[aria-pressed="true"], #agent-toggle[aria-pressed="true"]) .active-composer-tools { display: flex; flex-wrap: wrap; gap: 5px; padding: 2px 8px 4px 45px; }
+.composer:has(#web-toggle[aria-pressed="true"], #research-toggle[aria-pressed="true"], #agent-toggle[aria-pressed="true"], .active-custom-agent:not([hidden])) .active-composer-tools { display: flex; flex-wrap: wrap; gap: 5px; padding: 2px 8px 4px 45px; }
 .composer:has(#web-toggle[aria-pressed="true"]) .active-web,
 .composer:has(#research-toggle[aria-pressed="true"]) .active-research,
-.composer:has(#agent-toggle[aria-pressed="true"]) .active-agent { display: inline-flex; color: var(--accent); padding: 1px 7px; background: #76dfd31a; border-radius: 100px; font-size: 10px; }
+.composer:has(#agent-toggle[aria-pressed="true"]) .active-agent,
+.active-composer-tools > .active-custom-agent { display: inline-flex; color: var(--accent); padding: 1px 7px; background: #76dfd31a; border-radius: 100px; font-size: 10px; }
 .send-button { display: grid; place-items: center; background: #3a3a3d; color: var(--ink); border: 0; }
 .send-button:hover { background: #4c4c50; }
 .send-button[name="stop"] { background: #703340; color: #fff3f4; }
