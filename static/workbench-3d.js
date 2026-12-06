@@ -138,6 +138,7 @@ export function mountHouseViewer(panel, previous = defaultDesign) {
   let distance = 30;
   let model;
   let frame = 0;
+  let renderDetail;
   let disposed = false;
   let load = 0;
   let drag;
@@ -156,9 +157,18 @@ export function mountHouseViewer(panel, previous = defaultDesign) {
         center + distance * Math.sin(elevation), distance * Math.cos(azimuth) * Math.cos(elevation));
       camera.lookAt(0, center, 0);
       renderer.render(scene, camera);
+      if (renderDetail) {
+        const detail = renderDetail;
+        renderDetail = undefined;
+        requestAnimationFrame(() => {
+          if (!disposed && !renderDetail && status.textContent === 'Rendering the 3D scene…') status.textContent = detail;
+        });
+      }
     });
   }
-  function display(next) {
+  function display(next, detail) {
+    status.textContent = 'Rendering the 3D scene…';
+    renderDetail = detail;
     if (model) {
       scene.remove(model);
       disposeMeshes(model);
@@ -170,16 +180,14 @@ export function mountHouseViewer(panel, previous = defaultDesign) {
   function showObj(geometry, name, text) {
     design.obj = { name, text };
     distance = 26;
-    display(new Mesh(geometry, new MeshStandardMaterial({ color: 0x67b5ae, side: DoubleSide })));
-    status.textContent = name + '. ' + help;
+    display(new Mesh(geometry, new MeshStandardMaterial({ color: 0x67b5ae, side: DoubleSide })), name + '. ' + help);
   }
   function resetModel() {
     ++load;
     design.obj = null;
     file.value = '';
     distance = Math.max(design.width, design.depth, design.floors * 5) * 2.4;
-    display(buildHouse(design));
-    status.textContent = help;
+    display(buildHouse(design), help);
   }
 
   file.addEventListener('change', async () => {
@@ -188,6 +196,7 @@ export function mountHouseViewer(panel, previous = defaultDesign) {
     const serial = ++load;
     try {
       if (selected.size > 2 * 1024 * 1024) throw new Error('Choose an OBJ up to 2 MB.');
+      status.textContent = 'Reading the selected OBJ model…';
       const text = await selected.text();
       if (serial !== load || disposed) return;
       showObj(geometryFromObj(text), selected.name, text);

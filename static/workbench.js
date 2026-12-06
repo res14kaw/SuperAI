@@ -435,7 +435,7 @@ export function createWorkbench(deps) {
           throw new Error('Save or discard the selected files’ open drafts before generating a preview.');
         }
         aiderBusy = true;
-        progress.textContent = 'Generating a local preview…';
+        progress.textContent = repair ? 'Preparing a local repair proposal…' : 'Generating a local preview…';
         cancel.hidden = false;
         try {
           const result = await api('/workspace/aider/preview', {
@@ -445,7 +445,7 @@ export function createWorkbench(deps) {
           if (result.id) reviewAider(result, repair);
           else progress.textContent = 'Aider returned no file changes for this request.';
         } finally {
-          if (progress.textContent.startsWith('Generating')) progress.textContent = '';
+          if (progress.textContent.startsWith('Generating') || progress.textContent.startsWith('Preparing')) progress.textContent = '';
           aiderBusy = false;
           cancel.hidden = true;
         }
@@ -673,7 +673,7 @@ export function createWorkbench(deps) {
     actions.hidden = true;
     actions.replaceChildren();
     selectTab('terminal');
-    pushOutput(`Running ${artifact.path || artifact.name}`);
+    pushOutput(`Running ${artifact.path || artifact.name} and checking for errors`);
     try {
       const existing = artifact.path && !artifact.dirty;
       const body = existing ? { path: artifact.path, approve, expected_content: artifact.code } : {

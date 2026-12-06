@@ -209,6 +209,54 @@ class NativeWindowStartupTests(unittest.TestCase):
         )
         return window, browser
 
+    def test_window_bounds_stay_in_the_primary_work_area(self):
+        from ctypes import POINTER, cast, wintypes
+
+        from native_window import _place_on_primary_monitor
+
+        for area, expected in (
+            ((0, 0, 1920, 1040), (80, 60, 1360, 860)),
+            ((88, 30, 1280, 780), (88, 30, 1192, 750)),
+            ((0, 0, 1440, 900), (80, 40, 1360, 860)),
+        ):
+            with self.subTest(work_area=area):
+                user32 = MagicMock()
+                form = SimpleNamespace(MinimumSize=SimpleNamespace(Width=640, Height=460))
+
+                def get_work_area(_action, _parameter, result, _flags, area=area):
+                    cast(result, POINTER(wintypes.RECT))[0] = wintypes.RECT(*area)
+                    return True
+
+                user32.SystemParametersInfoW.side_effect = get_work_area
+                _place_on_primary_monitor(user32, form, 1234)
+                user32.SetWindowPos.assert_called_once_with(1234, None, *expected, 0x0014)
+
+    def test_open_or_restore_repositions_shows_and_requests_foreground(self):
+        window, browser = self.make_window()
+        form = browser.native
+        form.IsDisposed = False
+        form.InvokeRequired = False
+        form.Handle.ToInt64.return_value = 1234
+        user32 = MagicMock()
+        actions = []
+        browser.restore.side_effect = lambda: actions.append("restore")
+        browser.show.side_effect = lambda: actions.append("show")
+        user32.SetForegroundWindow.side_effect = lambda _handle: actions.append("foreground")
+        with (
+            patch("native_window.ctypes.WinDLL", return_value=user32),
+            patch("native_window._place_on_primary_monitor", side_effect=lambda *_: actions.append("position")),
+        ):
+            window.show()
+            self.assertEqual(actions, [])
+            window._ready.set()
+            window.show()
+            self.assertEqual(actions, ["restore", "position", "show", "foreground"])
+            actions.clear()
+            window._on_restored()
+            self.assertEqual(actions, ["position", "show", "foreground"])
+        self.assertEqual(user32.SetForegroundWindow.call_count, 2)
+        user32.SetForegroundWindow.assert_called_with(1234)
+
     def test_navigation_waits_for_backend_and_renderer(self):
         url = "http://127.0.0.1:8000/auth?token=one-use"
         for backend_first in (False, True):

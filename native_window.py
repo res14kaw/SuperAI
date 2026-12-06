@@ -23,6 +23,10 @@ from pystray._base import Icon as TrayIcon
 _LOG = logging.getLogger("superai.desktop")
 _BACKGROUND = "#101419"
 _STARTUP_TIMEOUT = 30
+_WINDOW_X, _WINDOW_Y, _WINDOW_WIDTH, _WINDOW_HEIGHT = 80, 60, 1360, 860
+_SPI_GETWORKAREA = 0x0030
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
 TrayAction = Callable[[], str | None]
 
 
@@ -80,6 +84,36 @@ def _dark_title_bar(form: Any) -> None:
         apply(form.Handle.ToInt64(), 19, ctypes.byref(dark), ctypes.sizeof(dark))
 
 
+def _place_on_primary_monitor(user32: ctypes.WinDLL, form: Any, hwnd: int) -> None:
+    work_area = wintypes.RECT()
+    query = user32.SystemParametersInfoW
+    query.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+    query.restype = wintypes.BOOL
+    if not query(_SPI_GETWORKAREA, 0, ctypes.byref(work_area), 0):
+        # GetSystemMetrics indices 0 and 1 refer to the primary display.
+        work_area = wintypes.RECT(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+
+    available_width = work_area.right - work_area.left
+    available_height = work_area.bottom - work_area.top
+    if available_width <= 0 or available_height <= 0:
+        return
+    width = min(_WINDOW_WIDTH, available_width)
+    height = min(_WINDOW_HEIGHT, available_height)
+    minimum = form.MinimumSize
+    if minimum.Width > width or minimum.Height > height:
+        from System.Drawing import Size  # type: ignore[reportMissingImports]
+
+        form.MinimumSize = Size(min(minimum.Width, width), min(minimum.Height, height))
+    x = min(max(_WINDOW_X, work_area.left), work_area.right - width)
+    y = min(max(_WINDOW_Y, work_area.top), work_area.bottom - height)
+    position = user32.SetWindowPos
+    position.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                         ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    position.restype = wintypes.BOOL
+    if not position(hwnd, None, x, y, width, height, _SWP_NOZORDER | _SWP_NOACTIVATE):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 class NativeWindow:
     """Expose window actions to Python only. The local page has no privileged JS bridge."""
 
@@ -110,16 +144,46 @@ class NativeWindow:
         window.events.initialized += self._verify_renderer
         window.events.before_show += self._configure_main_form
         window.events.loaded += self._on_loaded
+        window.events.restored += self._on_restored
         window.events.closing += self._on_close
         window.events.closed += self._closed.set
 
     def show(self) -> None:
-        if not self._ready.is_set() or self._quitting.is_set():
+        self._present(restore=True)
+
+    def _on_restored(self) -> None:
+        self._present(restore=False)
+
+    def _present(self, *, restore: bool) -> None:
+        if not self._ready.is_set() or self._quitting.is_set() or self._closed.is_set():
             return
-        native: Any = self.window.native
-        if native is not None and str(native.WindowState) == "Minimized":
+        form: Any = self.window.native
+        if form is None:
+            return
+        if restore:
             self.window.restore()
-        self.window.show()
+
+        def present() -> None:
+            if self._quitting.is_set() or self._closed.is_set() or form.IsDisposed:
+                return
+            hwnd = int(form.Handle.ToInt64())
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            try:
+                _place_on_primary_monitor(user32, form, hwnd)
+            except OSError:
+                _LOG.warning("SuperAI could not reposition its window.")
+            self.window.show()
+            foreground = user32.SetForegroundWindow
+            foreground.argtypes = [wintypes.HWND]
+            foreground.restype = wintypes.BOOL
+            foreground(hwnd)
+
+        if form.InvokeRequired:
+            from System import Action  # type: ignore[reportMissingImports]
+
+            form.Invoke(Action(present))
+        else:
+            present()
 
     def reload(self, auth_url: str) -> None:
         if _auth_origin(auth_url) != self._origin:
@@ -364,7 +428,8 @@ def run_native_window(
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
     webview.settings["REMOTE_DEBUGGING_PORT"] = None
     window = webview.create_window(
-        "SuperAI", html="<!doctype html><title>SuperAI</title>", width=1400, height=900,
+        "SuperAI", html="<!doctype html><title>SuperAI</title>",
+        width=_WINDOW_WIDTH, height=_WINDOW_HEIGHT, x=_WINDOW_X, y=_WINDOW_Y,
         min_size=(640, 460), hidden=True, resizable=True,
         text_select=True, background_color=_BACKGROUND,
     )
