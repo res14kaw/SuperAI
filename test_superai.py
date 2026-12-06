@@ -11,7 +11,7 @@ import socket
 import sqlite3
 import sys
 import unittest
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -376,6 +376,106 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/threads", json={"title": title})
         self.assertEqual(response.status_code, 201)
         return f"/api/threads/{response.json()['id']}"
+
+    @asynccontextmanager
+    async def sync_feed(self, client):
+        request = client.build_request("GET", "/api/sync/events")
+        outgoing = asyncio.Queue()
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                 "method": "GET", "path": request.url.path, "query_string": b"", "root_path": "",
+                 "scheme": request.url.scheme, "client": ("127.0.0.1", 54321),
+                 "headers": [(name.lower(), value) for name, value in request.headers.raw]}
+        task = asyncio.create_task(self.app(scope, incoming.get, outgoing.put))
+        buffer = b""
+
+        async def next_change(kind=None):
+            nonlocal buffer
+            async with asyncio.timeout(5):
+                while True:
+                    if b"\n\n" not in buffer:
+                        message = await outgoing.get()
+                        self.assertIs(message.get("more_body"), True, "The sync stream closed early")
+                        buffer += message.get("body", b"")
+                        continue
+                    frame, buffer = buffer.split(b"\n\n", 1)
+                    if not frame.startswith(b"event: sync\ndata: "):
+                        continue
+                    change = json.loads(frame.split(b"\n", 1)[1].removeprefix(b"data: "))
+                    self.assertLessEqual(set(change), {"kind", "thread_id", "deleted"})
+                    if kind is None or kind == change["kind"]:
+                        return change
+
+        try:
+            start = await asyncio.wait_for(outgoing.get(), 5)
+            self.assertEqual(start.get("status"), 200)
+            self.assertIn(b"text/event-stream", dict(start["headers"])[b"content-type"])
+            yield next_change
+        finally:
+            incoming.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(task, 5)
+
+    async def test_phone_and_laptop_sync_broadcasts_thread_and_message_changes(self):
+        from remote_phone import RemotePhone
+        from test_remote_phone import ORIGIN, PASSWORD, PHONE, FakeTailscale
+
+        self.app.state.remote_phone = RemotePhone(self.directory, FakeTailscale())
+        setup = await self.client.patch("/api/remote-phone", json={"enabled": True, "password": PASSWORD})
+        self.assertEqual(setup.status_code, 200, setup.text)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(self.app, client=("127.0.0.1", 54321)),
+                                     base_url=ORIGIN, headers={**PHONE, "Origin": ORIGIN}) as phone:
+            anonymous = await phone.get("/api/sync/events")
+            self.assertEqual(anonymous.status_code, 403)
+            self.assertEqual(anonymous.json()["code"], "remote_session_required")
+            self.assertEqual((await phone.post("/remote-login", json={"password": "incorrect PIN"})).status_code, 401)
+            login = await phone.post("/remote-login", json={"password": PASSWORD})
+            self.assertEqual(login.status_code, 200)
+            for flag in ("secure", "httponly", "samesite=strict"):
+                self.assertIn(flag, login.headers["set-cookie"].lower())
+
+            page = await phone.get("/")
+            self.assertIn('href="/static/icons/superai-180.png"', page.text)
+            self.assertEqual((await phone.get("/static/icons/superai-180.png")).status_code, 200)
+            manifest = await phone.get("/static/manifest.json")
+            self.assertEqual(manifest.status_code, 200)
+            self.assertEqual((manifest.json()["display"], manifest.json()["orientation"]), ("standalone", "portrait"))
+            worker = await phone.get("/sw.js")
+            self.assertEqual(worker.status_code, 200)
+            self.assertEqual(worker.headers["service-worker-allowed"], "/")
+            self.assertEqual(worker.headers["cache-control"], "no-cache")
+
+            async with self.sync_feed(self.client) as laptop_event, self.sync_feed(phone) as phone_event:
+                self.assertEqual(await laptop_event(), {"kind": "ready"})
+                self.assertEqual(await phone_event(), {"kind": "ready"})
+                created = await phone.post("/api/threads", json={"title": "Phone chat"})
+                self.assertEqual(created.status_code, 201)
+                identifier = created.json()["id"]
+                location = f"/api/threads/{identifier}"
+                thread_change = {"kind": "thread", "thread_id": identifier}
+                self.assertEqual(await laptop_event("thread"), thread_change)
+                self.assertEqual(await phone_event("thread"), thread_change)
+
+                renamed = await self.client.patch(location, json={"title": "Renamed on laptop"})
+                self.assertEqual(renamed.status_code, 200)
+                self.assertEqual(await laptop_event("thread"), thread_change)
+                self.assertEqual(await phone_event("thread"), thread_change)
+
+                sent = await phone.post(location + "/chat", json={"message": "Private sync fixture", "routing_mode": "offline"})
+                self.assertTrue(any(event == "done" for event, _ in events(sent)))
+                message_change = {"kind": "message", "thread_id": identifier}
+                self.assertEqual(await laptop_event("message"), message_change)
+                self.assertEqual(await phone_event("message"), message_change)
+                shared = (await self.client.get(location)).json()
+                self.assertEqual(shared["thread"]["title"], "Renamed on laptop")
+                self.assertEqual([item["role"] for item in shared["messages"]], ["user", "assistant"])
+
+                removed = await self.client.delete(location)
+                self.assertLess(removed.status_code, 300)
+                while not (deletion := await phone_event("thread")).get("deleted"):
+                    pass
+                self.assertEqual(deletion, {**thread_change, "deleted": True})
+                self.assertEqual((await phone.get(location)).status_code, 404)
 
     async def test_chat_branch_preserves_private_context_and_original(self):
         project = (await self.client.post("/api/projects", json={"name": "Branch review"})).json()

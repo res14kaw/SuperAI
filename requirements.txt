@@ -17,7 +17,7 @@ defusedxml==0.7.1
 playwright==1.65.3
 psutil==7.2.2
 Pillow==13.0.0
-qrcode==8.2
+qrcode[pil]==8.2
 imageio-ffmpeg==0.8.2
 edge-tts==7.4.2
 tzdata==2026.6

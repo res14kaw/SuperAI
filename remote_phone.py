@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -14,7 +15,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,9 @@ _TAILNET_RANGES = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("
 _VERIFY_INTERVAL = 10
 _ATTEMPT_LIMIT = 5
 _ATTEMPT_WINDOW = 10 * 60
+_POWER_CHECK_INTERVAL = 2
+_LOG = logging.getLogger(__name__)
+_HTTPS_SETUP = "Enable HTTPS Certificates in Tailscale DNS settings, then check again."
 
 
 class PhoneAccessError(ValueError):
@@ -43,6 +48,7 @@ class PhoneSettings:
     host: str = ""
     salt: bytes = b""
     verifier: bytes = b""
+    keep_awake: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,12 +83,14 @@ def _read_settings(path: Path) -> PhoneSettings:
             return PhoneSettings()
         row = json.loads(path.read_text(encoding="utf-8"))
         host, enabled = row["host"], row["enabled"]
+        keep_awake = row.get("keep_awake", False)
         salt, verifier = bytes.fromhex(row["salt"]), bytes.fromhex(row["verifier"])
-        if (type(enabled) is not bool or not isinstance(host, str) or (host and _HOST.fullmatch(host) is None)
+        if (type(enabled) is not bool or type(keep_awake) is not bool
+                or not isinstance(host, str) or (host and _HOST.fullmatch(host) is None)
                 or len(salt) not in {0, 16} or len(verifier) != 2 * len(salt)
                 or (enabled and not (host and verifier))):
             return PhoneSettings()
-        return PhoneSettings(enabled, host, salt, verifier)
+        return PhoneSettings(enabled, host, salt, verifier, keep_awake)
     except (OSError, ValueError, TypeError, KeyError):
         return PhoneSettings()
 
@@ -94,7 +102,7 @@ def _write_settings(path: Path, state: PhoneSettings) -> None:
                                          delete=False) as handle:
             temporary = Path(handle.name)
             json.dump({"enabled": state.enabled, "host": state.host, "salt": state.salt.hex(),
-                       "verifier": state.verifier.hex()}, handle)
+                       "verifier": state.verifier.hex(), "keep_awake": state.keep_awake}, handle)
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(path)
@@ -115,7 +123,8 @@ class Tailscale:
         if not self.executable.is_file():
             raise PhoneAccessError("Install and sign in to the Windows Tailscale app to enable phone access.")
         try:
-            process = subprocess.run([str(self.executable), *arguments], capture_output=True, check=False,
+            process = subprocess.run([str(self.executable), *arguments], stdin=subprocess.DEVNULL,
+                                     capture_output=True, check=False,
                                      encoding="utf-8", errors="replace", timeout=timeout,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # nosec B603
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -134,7 +143,7 @@ class Tailscale:
             raise PhoneAccessError("Tailscale returned an unreadable status.")
         return value
 
-    def hostname(self) -> str:
+    def node(self) -> tuple[str, bool | None]:
         info = self._json("status", "--json")
         if info.get("BackendState") != "Running":
             raise PhoneAccessError("Connect this laptop to your tailnet in the Tailscale app.")
@@ -143,7 +152,17 @@ class Tailscale:
         host = name.rstrip(".").lower() if isinstance(name, str) else ""
         if _HOST.fullmatch(host) is None:
             raise PhoneAccessError("Enable MagicDNS in your Tailscale tailnet to get a private phone address.")
-        return host
+        # The status field lists names eligible for a certificate, even before Serve provisions one.
+        domains = info.get("CertDomains")
+        https_ready = None
+        if "CertDomains" in info:
+            https_ready = isinstance(domains, list) and any(
+                isinstance(domain, str) and domain.rstrip(".").lower() == host for domain in domains
+            )
+        return host, https_ready
+
+    def hostname(self) -> str:
+        return self.node()[0]
 
     def _root(self, host: str) -> tuple[bool, dict, Any]:
         endpoint = host + ":443"
@@ -161,7 +180,8 @@ class Tailscale:
         return funnel.get(endpoint) is True, handlers, handlers.get("/")
 
     def verified(self, host: str) -> bool:
-        if self.hostname() != host:
+        current, https_ready = self.node()
+        if current != host or https_ready is False:
             return False
         public, _, root = self._root(host)
         return not public and isinstance(root, dict) and root == {"Proxy": TARGET}
@@ -185,6 +205,42 @@ class Tailscale:
             self._run("serve", "--bg", "--https=443", "--set-path=/", "off")
 
 
+def _maintain_awake(is_enabled, finished: threading.Event) -> None:
+    """Keep an AC-powered laptop awake for an opted-in, authenticated phone session."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PowerStatus(ctypes.Structure):
+        _fields_ = [("ac", wintypes.BYTE), ("battery_flag", wintypes.BYTE),
+                    ("battery_percent", wintypes.BYTE), ("system_status", wintypes.BYTE),
+                    ("battery_life", wintypes.DWORD), ("battery_full_life", wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_power = kernel.GetSystemPowerStatus
+    get_power.argtypes = [ctypes.POINTER(PowerStatus)]
+    get_power.restype = wintypes.BOOL
+    set_execution = kernel.SetThreadExecutionState
+    set_execution.argtypes = [wintypes.DWORD]
+    set_execution.restype = wintypes.DWORD
+    continuous = 0x80000000
+    system_required = 0x00000001
+    held = False
+    power = PowerStatus()
+    try:
+        while not finished.is_set():
+            wanted = bool(is_enabled() and get_power(ctypes.byref(power)) and power.ac == 1)
+            if wanted != held:
+                if not set_execution(continuous | (system_required if wanted else 0)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                held = wanted
+            finished.wait(_POWER_CHECK_INTERVAL)
+    except OSError:
+        _LOG.warning("Windows did not accept the SuperAI phone sleep guard.")
+    finally:
+        if held:
+            set_execution(continuous)
+
+
 class RemotePhone:
     def __init__(self, state_dir: Path, tailscale: Tailscale | None = None):
         self._path = Path(state_dir) / CONFIG_NAME
@@ -195,6 +251,9 @@ class RemotePhone:
         self._recent_failures: list[float] = []
         self._verified_until = 0.0
         self._serving = False
+        self._presence_lock = threading.Lock()
+        self._connected = 0
+        self._awake_stop: threading.Event | None = None
 
     def _verify_cached(self) -> bool:
         state = self._settings
@@ -212,24 +271,34 @@ class RemotePhone:
     def status(self) -> dict[str, Any]:
         with self._lock:
             active = self._verify_cached()
+            https_ready = None
             try:
-                self._tailscale.hostname()
+                _, https_ready = self._tailscale.node()
                 ready, detail = True, ""
             except PhoneAccessError as exc:
                 ready, detail = False, str(exc)
-            if self._settings.enabled and not active and ready:
+            if https_ready is False:
+                active, detail = False, _HTTPS_SETUP
+            elif self._settings.enabled and not active and ready:
                 detail = "The private SuperAI Serve route is inactive. Disable phone access and enable it again."
             return {"enabled": self._settings.enabled, "active": active, "configured": bool(self._settings.verifier),
-                    "ready": ready, "detail": detail, "url": f"https://{self._settings.host}/" if active else None}
+                    "ready": ready, "detail": detail, "url": f"https://{self._settings.host}/" if active else None,
+                    "https_ready": https_ready, "keep_awake": self._settings.keep_awake, "awake_supported": os.name == "nt"}
 
-    def change(self, *, enabled: bool | None, password: str | None, revoke) -> None:
-        if enabled is None and password is None:
-            raise PhoneAccessError("Set a remote password or change the phone access toggle.")
+    def change(self, *, enabled: bool | None, password: str | None, revoke, keep_awake: bool | None = None) -> None:
+        if enabled is None and password is None and keep_awake is None:
+            raise PhoneAccessError("Choose a phone access setting to change.")
         with self._lock:
             state = self._settings
+            if keep_awake is not None and keep_awake != state.keep_awake:
+                if keep_awake and os.name != "nt":
+                    raise PhoneAccessError("The phone sleep guard is available on Windows.")
+                state = replace(state, keep_awake=keep_awake)
+                _write_settings(self._path, state)
+                self._settings = state
             if password is not None:
                 salt = secrets.token_bytes(16)
-                state = PhoneSettings(state.enabled, state.host, salt, _derive(_password_bytes(password), salt))
+                state = replace(state, salt=salt, verifier=_derive(_password_bytes(password), salt))
                 _write_settings(self._path, state)
                 self._settings = state
                 self._attempts.clear()
@@ -238,14 +307,16 @@ class RemotePhone:
             if enabled is True:
                 if not state.verifier:
                     raise PhoneAccessError("Save a remote PIN or password before enabling phone access.")
-                host = self._tailscale.hostname()
+                host, https_ready = self._tailscale.node()
+                if https_ready is False:
+                    raise PhoneAccessError(_HTTPS_SETUP)
                 if state.enabled and state.host == host and self._tailscale.verified(host):
                     return
                 new_route = self._tailscale.enable(host)
                 try:
                     if not self._tailscale.verified(host):
                         raise PhoneAccessError("Private Tailscale HTTPS is not active. Check the Tailscale app and tailnet settings.")
-                    next_state = PhoneSettings(True, host, state.salt, state.verifier)
+                    next_state = replace(state, enabled=True, host=host)
                     _write_settings(self._path, next_state)
                 except PhoneAccessError:
                     if new_route:
@@ -259,12 +330,37 @@ class RemotePhone:
                 self._verified_until = time.monotonic() + _VERIFY_INTERVAL
                 revoke()
             elif enabled is False:
-                next_state = PhoneSettings(False, state.host, state.salt, state.verifier)
+                next_state = replace(state, enabled=False)
                 _write_settings(self._path, next_state)
                 self._settings = next_state
                 revoke()
                 if state.host:
                     self._tailscale.disable(state.host)
+
+    @contextmanager
+    def connected(self):
+        if os.name != "nt":
+            yield
+            return
+        with self._presence_lock:
+            if self._connected == 0:
+                finished = threading.Event()
+                threading.Thread(target=_maintain_awake, args=(self._should_hold_awake, finished),
+                                 name="superai-phone-awake", daemon=True).start()
+                self._awake_stop = finished
+            self._connected += 1
+        try:
+            yield
+        finally:
+            with self._presence_lock:
+                self._connected -= 1
+                if self._connected == 0 and self._awake_stop is not None:
+                    self._awake_stop.set()
+                    self._awake_stop = None
+
+    def _should_hold_awake(self) -> bool:
+        state = self._settings
+        return state.keep_awake and state.enabled and self._serving
 
     def peer(self, request: HTTPConnection) -> PhonePeer | None:
         with self._lock:

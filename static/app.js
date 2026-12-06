@@ -37,6 +37,7 @@ const expandedProjects = new Map();
 const messageViews = new WeakMap();
 let latestSearch = 0;
 let latestThread = 0;
+let openingThread = null;
 let fieldSequence = 0;
 let noticeTimer;
 const renderOptions = { renderer: window.marked ? new window.marked.Renderer() : null };
@@ -91,7 +92,9 @@ async function fetchApi(path, options = {}) {
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     requireSession(response, payload);
-    throw new Error(errorText(payload.detail || payload.message || `Request failed (${response.status}).`));
+    const error = new Error(errorText(payload.detail || payload.message || `Request failed (${response.status}).`));
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -254,7 +257,7 @@ function refreshStatus() {
 }
 
 function renderStatus() {
-  byId('snap-screen').hidden = !desktopAccess || state.status.snap_screen === false;
+  byId('snap-screen').hidden = state.status.snap_screen === false;
   updateHomeCapture();
   const online = (typeof state.status.ollama === 'object' ? state.status.ollama?.available : state.status.ollama) === true;
   byId('connection-dot').className = online ? 'online' : 'offline';
@@ -321,20 +324,20 @@ function renderThreads() {
   renderProjects();
 }
 
-async function loadProjects() {
-  state.projects = listFrom(await api('/projects'), 'projects');
+async function loadProjects({ signal } = {}) {
+  state.projects = listFrom(await api('/projects', { signal }), 'projects');
   renderThreads();
 }
 
-async function loadThreads() {
+async function loadThreads({ updateActive = true, signal } = {}) {
   const current = ++latestSearch;
   const query = byId('history-query').value.trim();
   const visibleThread = state.thread;
-  const threads = listFrom(await api(`/threads${query ? `?q=${encodeURIComponent(query)}` : ''}`), 'threads');
+  const threads = listFrom(await api(`/threads${query ? `?q=${encodeURIComponent(query)}` : ''}`, { signal }), 'threads');
   if (current !== latestSearch) return;
   state.threads = threads;
   const currentThread = threads.find(({ id }) => id === state.thread?.id);
-  if (currentThread && state.thread === visibleThread) updateThreadPrivacy(currentThread.id, currentThread);
+  if (updateActive && currentThread && state.thread === visibleThread) updateThreadPrivacy(currentThread.id, currentThread);
   else renderThreads();
 }
 
@@ -457,7 +460,7 @@ function resetWebInputs() {
   byId('research-toggle').setAttribute('aria-pressed', 'false');
 }
 
-function clearThread() {
+function clearThread({ preserveDraft = false } = {}) {
   ++latestThread;
   state.thread = null;
   state.historyUnlockAvailable = false;
@@ -467,7 +470,7 @@ function clearThread() {
   state.artifacts = [];
   localStorage.removeItem('superai-thread');
   byId('messages').replaceChildren();
-  byId('message').value = '';
+  if (!preserveDraft) byId('message').value = '';
   renderThreadHeader();
   renderAttachments();
   showConversation();
@@ -477,7 +480,11 @@ function clearThread() {
 async function openThread(id) {
   if (state.generation || creatingThread || stopping) return notice('Wait for the current chat to finish before switching.');
   const request = ++latestThread;
-  const payload = await api(`/threads/${id}`);
+  const opening = { id };
+  openingThread = opening;
+  const payload = await api(`/threads/${id}`).finally(() => {
+    if (openingThread === opening) openingThread = null;
+  });
   if (request !== latestThread || state.generation) return;
   state.thread = payload.thread || payload;
   state.historyUnlockAvailable = false;
@@ -495,6 +502,163 @@ async function openThread(id) {
   showConversation();
   scrollToLatest(true);
   closeSidebar();
+}
+
+const pendingChatSync = { threads: false, projects: false, active: false };
+let chatSyncTimer;
+let chatSyncReading = false;
+let chatSyncReadDelay = 400;
+const chatSyncReachable = () => desktopAccess || !document.hidden && navigator.onLine;
+
+function scheduleChatSync(delay = 65) {
+  if (!chatSyncTimer && !chatSyncReading && chatSyncReachable() && Object.values(pendingChatSync).some(Boolean)) {
+    chatSyncTimer = setTimeout(refreshChatSync, delay);
+  }
+}
+
+function receiveChatSync({ kind, thread_id: threadId }) {
+  const reload = kind === 'ready' || kind === 'reset';
+  pendingChatSync.threads = true;
+  pendingChatSync.projects ||= reload || kind === 'project';
+  pendingChatSync.active ||= (reload && Boolean(state.thread)) || kind === 'project' ||
+    (threadId != null && (String(state.thread?.id) === String(threadId) || String(openingThread?.id) === String(threadId)));
+  scheduleChatSync();
+}
+
+function activeChatBusy() {
+  return Boolean(state.generation || state.uploads || creatingThread || openingThread || stopping || unlockingThread !== null ||
+    workbench.isRunning() || document.querySelector('#messages .inline-message-edit') ||
+    document.activeElement?.matches('#workspace .code-editor'));
+}
+
+function reconcileMessages(messages) {
+  const current = state.messages;
+  const scroller = byId('scroll-area');
+  const follow = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 180;
+  let common = 0;
+  while (common < current.length && common < messages.length) {
+    const local = current[common];
+    const saved = messages[common];
+    if ((local.id != null && local.id !== saved.id) || local.role !== saved.role || local.content !== saved.content ||
+        Boolean(local.interrupted) !== Boolean(saved.interrupted) ||
+        JSON.stringify(local.sources || []) !== JSON.stringify(saved.sources || [])) break;
+    Object.assign(local, saved);
+    common++;
+  }
+  const removed = new Set();
+  for (const message of current.slice(common)) {
+    const view = messageViews.get(message);
+    if (!view) continue;
+    removed.add(String(view.key));
+    view.row.remove();
+  }
+  if (removed.size) {
+    state.artifacts = state.artifacts.filter(({ key }) => !removed.has(key.slice(0, key.lastIndexOf('-'))));
+  }
+  const added = messages.slice(common);
+  state.messages = [...current.slice(0, common), ...added];
+  for (const [index, message] of added.entries()) appendMessage(message, message.id ?? common + index);
+  showConversation();
+  if (added.length && follow) scrollToLatest(true);
+}
+
+async function refreshSyncedThread() {
+  const thread = state.thread;
+  if (!thread) return;
+  const request = latestThread;
+  const isCurrent = () => request === latestThread && state.thread?.id === thread.id;
+  let payload;
+  try {
+    payload = await api(`/threads/${encodeURIComponent(thread.id)}`, { signal: AbortSignal.timeout(15000) });
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    if (!isCurrent()) return;
+    if (activeChatBusy()) pendingChatSync.active = true;
+    else {
+      clearThread({ preserveDraft: true });
+      notice('This chat was removed.');
+    }
+    return;
+  }
+  if (!isCurrent()) return;
+  if (activeChatBusy()) {
+    pendingChatSync.active = true;
+    return;
+  }
+  // Keep the thread object and existing message views while reconciling saved state.
+  Object.assign(state.thread, payload.thread);
+  if (state.thread.cloud_override) state.historyUnlockAvailable = false;
+  reconcileMessages(payload.messages || []);
+  if (JSON.stringify(state.documents) !== JSON.stringify(payload.documents || [])) {
+    state.documents = payload.documents || [];
+    renderAttachments();
+  }
+  renderThreadHeader();
+}
+
+async function refreshChatSync() {
+  chatSyncTimer = undefined;
+  if (chatSyncReading || !chatSyncReachable()) return;
+  chatSyncReading = true;
+  const jobs = [];
+  const take = (key, action) => {
+    if (!pendingChatSync[key]) return;
+    pendingChatSync[key] = false;
+    jobs.push({ key, request: action() });
+  };
+  take('projects', () => loadProjects({ signal: AbortSignal.timeout(15000) }));
+  take('threads', () => loadThreads({ updateActive: false, signal: AbortSignal.timeout(15000) }));
+  if (!activeChatBusy()) take('active', refreshSyncedThread);
+  const results = await Promise.allSettled(jobs.map(({ request }) => request));
+  let failed = false;
+  for (const [index, result] of results.entries()) {
+    if (result.status !== 'rejected' || result.reason?.name === 'SessionRequired') continue;
+    pendingChatSync[jobs[index].key] = true;
+    failed = true;
+  }
+  chatSyncReading = false;
+  const delay = failed ? chatSyncReadDelay : (pendingChatSync.active && activeChatBusy() ? 350 : 65);
+  chatSyncReadDelay = failed ? Math.min(chatSyncReadDelay * 2, 12000) : 400;
+  scheduleChatSync(delay);
+}
+
+function startChatSync() {
+  let controller;
+  let retry;
+  let delay = 650;
+  let sessionEnded = false;
+  const connect = () => {
+    if (controller || sessionEnded || !chatSyncReachable()) return;
+    clearTimeout(retry);
+    const connection = new AbortController();
+    controller = connection;
+    stream('/sync/events', undefined, (event, payload) => {
+      if (event !== 'sync' || connection.signal.aborted) return;
+      delay = 650;
+      receiveChatSync(payload);
+    }, connection.signal, 'GET').catch((error) => {
+      sessionEnded ||= error.name === 'SessionRequired';
+    }).finally(() => {
+      if (controller !== connection) return;
+      controller = undefined;
+      if (sessionEnded || connection.signal.aborted) return;
+      retry = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 12000);
+    });
+  };
+  const suspend = () => {
+    clearTimeout(chatSyncTimer);
+    chatSyncTimer = undefined;
+    clearTimeout(retry);
+    controller?.abort();
+    controller = undefined;
+  };
+  window.addEventListener('pagehide', suspend);
+  window.addEventListener('pageshow', connect);
+  window.addEventListener('offline', () => { if (!desktopAccess) suspend(); });
+  window.addEventListener('online', connect);
+  document.addEventListener('visibilitychange', () => document.hidden && !desktopAccess ? suspend() : connect());
+  connect();
 }
 
 let creatingThread;
@@ -1366,6 +1530,7 @@ function openDialog(title, children, className = '') {
   byId('dialog-title').textContent = title;
   byId('dialog-body').replaceChildren(...children);
   if (!dialog.open) dialog.showModal();
+  syncMobilePanels();
 }
 
 function field(label, input, help) {
@@ -1507,7 +1672,11 @@ function settingsDialog() {
     byId('dialog').close();
     notice('Settings saved.');
   });
-  openDialog('Settings', [form, backupControls(), createRemotePhoneSettings({ api, element, button, field })]);
+  const connections = button('Connections & Extensions', 'button', 'connections');
+  connections.append('Connections & Extensions');
+  connections.addEventListener('click', connectionsHub.open);
+  openDialog('Settings', [element('div', { className: 'form-actions' }, connections),
+    form, backupControls(), createRemotePhoneSettings({ api, element, button, field })]);
 }
 
 function modeDialog() {
@@ -1779,12 +1948,13 @@ function closeSidebar() {
   syncSidebar();
 }
 
-const narrowScreen = matchMedia('(max-width: 760px), (max-height: 540px) and (pointer: coarse)');
+const narrowScreen = matchMedia('(max-width: 768px), (max-height: 540px) and (pointer: coarse)');
 
 function syncSidebar() {
   const app = byId('app');
   const open = narrowScreen.matches ? app.classList.contains('sidebar-open') : !app.classList.contains('sidebar-collapsed');
   byId('sidebar-toggle').setAttribute('aria-expanded', String(open));
+  byId('mobile-nav-chats')?.setAttribute('aria-expanded', String(narrowScreen.matches && open));
 }
 
 function toggleSidebar() {
@@ -1852,7 +2022,7 @@ function showCommandPalette() {
   };
   const switchPhoneAccess = async () => {
     const phone = await api('/remote-phone');
-    if (!phone.enabled && !(phone.configured && phone.ready)) return settingsDialog();
+    if (!phone.enabled && !(phone.configured && phone.ready && phone.https_ready !== false)) return settingsDialog();
     const result = await api('/remote-phone', { method: 'PATCH', body: { enabled: !phone.enabled } });
     notice(result.enabled ? 'Tailscale phone access enabled.' : 'Tailscale phone access disabled.');
     if (result.enabled) settingsDialog();
@@ -1900,13 +2070,20 @@ function attachFiles(files, photosOnly = false) {
 
 function updateHomeCapture() {
   const tile = document.querySelector('[data-home-action="snap"]');
-  const available = desktopAccess && state.status.snap_screen !== false;
+  const available = state.status.snap_screen !== false;
   tile.disabled = !available || byId('snap-screen').disabled;
-  byId('home-snap-note').textContent = available ? 'Capture this display' : 'On the Windows workstation';
+  byId('home-snap-note').textContent = available ? (desktopAccess ? 'Capture this display' : 'On your Windows laptop') : 'Screen capture unavailable';
+  if (!desktopAccess) {
+    tile.querySelector('strong').textContent = 'Capture laptop screen';
+    const capture = byId('snap-screen');
+    capture.setAttribute('aria-label', 'Capture laptop screen');
+    capture.title = 'Capture the laptop display for local Vision';
+    capture.querySelector('span').textContent = 'Capture laptop screen';
+  }
 }
 
 function snapScreenFromComposer() {
-  if (!desktopAccess || state.status.snap_screen === false || byId('snap-screen').disabled) return;
+  if (state.status.snap_screen === false || byId('snap-screen').disabled) return;
   const input = byId('message');
   const content = input.value.trim() || 'Look at my screen and help me fix this.';
   return generateReply({ content, input, snapScreen: true });
@@ -1980,6 +2157,86 @@ async function openDiagnostics() {
   }
 }
 
+function syncMobilePanels() {
+  const dialog = byId('dialog');
+  const title = byId('dialog-title').textContent;
+  byId('mobile-nav-workbench')?.setAttribute('aria-expanded', String(!byId('workspace').hidden));
+  byId('mobile-nav-tools')?.setAttribute('aria-expanded', String(dialog.open && title === '1-Tap Tools'));
+  byId('mobile-nav-settings')?.setAttribute('aria-expanded', String(dialog.open && ['Settings', 'Connections & Extensions'].includes(title)));
+}
+
+function bindMobileNavigation(actions) {
+  const nav = byId('mobile-nav');
+  if (!nav) return;
+  const dialog = byId('dialog');
+  const workspace = byId('workspace');
+  const closeWorkbench = () => { if (!workspace.hidden) byId('workspace-close').click(); };
+  const selectTool = (action) => {
+    dialog.close();
+    Promise.resolve().then(action).catch(report);
+  };
+  const openTools = () => {
+    closeSidebar();
+    const tools = [...document.querySelectorAll('#welcome [data-home-action]')].map((tile) => {
+      const action = element('button', { type: 'button', disabled: tile.disabled },
+        tile.querySelector('.tile-icon').cloneNode(true), element('strong', { textContent: tile.querySelector('strong').textContent }),
+        element('small', { textContent: tile.querySelector('small').textContent }));
+      action.addEventListener('click', () => selectTool(actions[tile.dataset.homeAction]));
+      return action;
+    });
+    const palette = button('All tools');
+    palette.addEventListener('click', () => selectTool(showCommandPalette));
+    openDialog('1-Tap Tools', [element('div', { className: 'quick-start mobile-tool-grid' }, ...tools),
+      element('div', { className: 'form-actions' }, palette)], 'mobile-tools-dialog');
+  };
+  byId('mobile-nav-chats').addEventListener('click', () => {
+    closeWorkbench();
+    toggleSidebar();
+  });
+  byId('mobile-nav-tools').addEventListener('click', openTools);
+  byId('mobile-nav-workbench').addEventListener('click', () => {
+    closeSidebar();
+    byId('workspace-toggle').click();
+  });
+  byId('mobile-nav-settings').addEventListener('click', () => {
+    closeSidebar();
+    settingsDialog();
+  });
+  dialog.addEventListener('close', syncMobilePanels);
+  new MutationObserver(syncMobilePanels).observe(workspace, { attributes: true, attributeFilter: ['hidden'] });
+  syncMobilePanels();
+
+  function bindSwipe(target, opening) {
+    if (!target) return;
+    let start;
+    target.addEventListener('touchstart', (event) => {
+      start = undefined;
+      if (!narrowScreen.matches || event.touches.length !== 1 || event.target.closest('button, a, input, textarea, select, video')) return;
+      const touch = event.touches[0];
+      // Leave the screen edge to the browser's own back gesture.
+      if (opening && (touch.clientX < 14 || touch.clientX > 46)) return;
+      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY };
+    }, { passive: true });
+    target.addEventListener('touchend', (event) => {
+      if (!start) return;
+      const touch = Array.from(event.changedTouches).find(({ identifier }) => identifier === start.id);
+      const origin = start;
+      start = undefined;
+      if (!touch) return;
+      const horizontal = (touch.clientX - origin.x) * (opening ? 1 : -1);
+      if (horizontal < Math.max(60, Math.abs(touch.clientY - origin.y) * 1.5)) return;
+      if (opening) {
+        closeWorkbench();
+        byId('app').classList.add('sidebar-open');
+        syncSidebar();
+      } else closeSidebar();
+    }, { passive: true });
+    target.addEventListener('touchcancel', () => { start = undefined; });
+  }
+  bindSwipe(document.querySelector('[data-mobile-chat-gesture]'), true);
+  bindSwipe(byId('chat-sidebar'), false);
+}
+
 function initEvents() {
   byId('cloud-unlock').addEventListener('click', unlockCloudRouting);
   byId('new-thread').addEventListener('click', newChat);
@@ -1997,7 +2254,7 @@ function initEvents() {
   byId('sidebar-toggle').addEventListener('click', toggleSidebar);
   byId('sidebar-scrim').addEventListener('click', closeSidebar);
   byId('app').addEventListener('click', (event) => {
-    if (byId('app').classList.contains('sidebar-open') && !event.target.closest('.sidebar, #sidebar-toggle')) closeSidebar();
+    if (byId('app').classList.contains('sidebar-open') && !event.target.closest('.sidebar, #sidebar-toggle, #mobile-nav-chats')) closeSidebar();
   });
   document.addEventListener('keydown', (event) => {
     if (byId('live-voice-overlay').open) return;
@@ -2100,11 +2357,12 @@ function initEvents() {
     diagnostics: openDiagnostics,
     snap: snapScreenFromComposer
   };
+  bindMobileNavigation(actions);
   for (const tile of document.querySelectorAll('[data-home-action]')) {
     tile.addEventListener('click', () => Promise.resolve(actions[tile.dataset.homeAction]?.()).catch(report));
   }
   const snapScreen = byId('snap-screen');
-  snapScreen.hidden = !desktopAccess;
+  snapScreen.hidden = state.status.snap_screen === false;
   updateHomeCapture();
   snapScreen.addEventListener('click', () => {
     tools.open = false;
@@ -2212,7 +2470,14 @@ async function init() {
   if (threads.status === 'rejected') report(threads.reason);
   if (projects.status === 'rejected') report(projects.reason);
   const saved = localStorage.getItem('superai-thread');
-  if (saved && state.threads.some((thread) => String(thread.id) === saved)) await openThread(saved);
+  if (saved && state.threads.some((thread) => String(thread.id) === saved)) {
+    await openThread(saved).catch((error) => {
+      if (error.status === 404) localStorage.removeItem('superai-thread');
+      else report(error);
+    });
+  }
+  startChatSync();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   refreshReminders().catch(() => {});
   setInterval(() => refreshReminders().catch(() => {}), 30000);
   setInterval(() => refreshStatus().catch(() => {}), 20000);

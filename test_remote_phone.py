@@ -1,10 +1,12 @@
 """Exercise phone access through the app with a simulated private tailnet."""
 
 import json
+import os
 import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from PIL import Image
@@ -28,12 +30,14 @@ class FakeTailscale(Tailscale):
     def __init__(self):
         self.public = False
         self.online = True
+        self.cert_domains = [HOST]
         self.handlers = {}
         self.commands = []
 
     def _run(self, *arguments: str, timeout: int = 10) -> str:
         if arguments == ("status", "--json"):
-            return json.dumps({"BackendState": "Running" if self.online else "NoState", "Self": {"DNSName": HOST + "."}})
+            return json.dumps({"BackendState": "Running" if self.online else "NoState",
+                               "Self": {"DNSName": HOST + "."}, "CertDomains": self.cert_domains})
         if arguments == ("serve", "status", "--json"):
             return json.dumps({"Web": {HOST + ":443": {"Handlers": self.handlers}},
                                "AllowFunnel": {HOST + ":443": self.public}})
@@ -58,6 +62,7 @@ class RemotePhoneTests(unittest.IsolatedAsyncioTestCase):
         self.launch = new_launch_token()
         self.auth = SessionAuth(self.launch)
         app = create_app(self.state_dir, session_auth=self.auth, phone_factory=lambda path: RemotePhone(path, self.cli))
+        self.app = app
         await self.enterAsyncContext(app.router.lifespan_context(app))
         self.transport = httpx.ASGITransport(app, client=("127.0.0.1", 43201))
         self.local = await self.enterAsyncContext(httpx.AsyncClient(transport=self.transport, base_url="http://127.0.0.1:8000"))
@@ -142,7 +147,8 @@ class RemotePhoneTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(manifest[field], "/")
         self.assertEqual(manifest["display"], "standalone")
 
-        expected_icons = {"/static/icons/superai-180.png": 180, "/static/icons/superai-512.png": 512}
+        self.assertEqual(manifest["orientation"], "portrait")
+        expected_icons = {f"/static/icons/superai-{size}.png": size for size in (180, 192, 512)}
         self.assertEqual({icon["src"] for icon in manifest["icons"]}, set(expected_icons))
         for icon in manifest["icons"]:
             with self.subTest(icon=icon["src"]):
@@ -156,6 +162,52 @@ class RemotePhoneTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(image.size, (size, size))
                     self.assertEqual(image.format, "PNG")
                     image.verify()
+
+    async def test_phone_snap_is_authenticated_and_uses_only_local_vision(self):
+        await self.enable_phone()
+        created = await self.local.post("/api/threads", json={"title": "Phone capture"})
+        path = f"/api/threads/{created.json()['id']}"
+        request = {"message": "Describe the laptop screen", "snap_screen": True}
+        image = BytesIO()
+        Image.new("RGB", (32, 32), "#174050").save(image, "PNG")
+        capture_path = self.app.state.workspace.write_capture(image.getvalue())
+        capture = AsyncMock(return_value={"path": capture_path, "private_image": image.getvalue()})
+
+        async def analyze(*_args):
+            yield "token", {"content": "The capture was analyzed locally."}
+
+        with (patch.object(self.app.state.system_agents, "capture_screen", capture),
+              patch("app.analyze_screen_capture", analyze),
+              patch.object(self.app.state.connections, "cloud_providers") as cloud):
+            rejected = await self.phone.post(path + "/chat", headers={"Origin": ORIGIN}, json=request)
+            self.assertEqual(rejected.status_code, 403)
+            self.assertEqual((await self.login()).status_code, 200)
+            self.assertEqual((await self.phone.post(path + "/chat", json=request)).status_code, 403)
+            capture.assert_not_awaited()
+            completed = await self.phone.post(path + "/chat", headers={"Origin": ORIGIN}, json=request)
+            self.assertEqual(completed.status_code, 200)
+            self.assertIn("event: done", completed.text)
+            self.assertIn("Local Vision", completed.text)
+            cloud.assert_not_called()
+            capture.assert_awaited_once()
+
+        thread = (await self.local.get(path)).json()
+        self.assertTrue(thread["thread"]["private_locked"])
+        self.assertEqual(thread["messages"][0]["sources"][0]["kind"], "snap_screen")
+        self.assertEqual(thread["messages"][0]["sources"][0]["capture_path"], capture_path)
+
+    @unittest.skipUnless(os.name == "nt", "Windows power API")
+    async def test_phone_sleep_preference_is_local_admin_only_and_persists(self):
+        await self.enable_phone()
+        self.assertEqual((await self.login()).status_code, 200)
+        remote = await self.phone.patch("/api/remote-phone", headers={"Origin": ORIGIN}, json={"keep_awake": True})
+        self.assertEqual(remote.status_code, 403)
+        local = await self.local.patch("/api/remote-phone", json={"keep_awake": True})
+        self.assertTrue(local.json()["keep_awake"])
+        self.assertTrue(RemotePhone(self.state_dir, self.cli).status()["keep_awake"])
+        self.assertEqual((await self.phone.get("/api/settings")).status_code, 200)
+        off = await self.local.patch("/api/remote-phone", json={"keep_awake": False})
+        self.assertFalse(off.json()["keep_awake"])
 
     async def test_password_rotation_disable_and_preserve_unrelated_routes(self):
         await self.enable_phone()
@@ -188,6 +240,27 @@ class RemotePhoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cli.handlers["/"], {"Proxy": "http://127.0.0.1:9000"})
         self.assertFalse((await self.local.get("/api/remote-phone")).json()["enabled"])
 
+    async def test_phone_setup_reports_missing_https_before_starting_serve(self):
+        self.cli.cert_domains = []
+        await self.authorize_laptop()
+        saved = await self.local.patch("/api/remote-phone", json={"password": PASSWORD})
+        self.assertTrue(saved.json()["configured"])
+        self.assertFalse(saved.json()["https_ready"])
+        self.assertIsNone(saved.json()["url"])
+        self.assertIn("HTTPS Certificates", saved.json()["detail"])
+        failed = await self.local.patch("/api/remote-phone", json={"enabled": True})
+        self.assertEqual(failed.status_code, 409)
+        self.assertIn("HTTPS Certificates", failed.json()["detail"])
+        self.assertEqual(self.cli.commands, [])
+        self.assertEqual((await self.local.get("/api/remote-phone/qr")).status_code, 409)
+
+        self.cli.cert_domains = [HOST + "."]
+        self.assertTrue((await self.local.get("/api/remote-phone")).json()["https_ready"])
+        enabled = await self.local.patch("/api/remote-phone", json={"enabled": True})
+        self.assertEqual(enabled.status_code, 200)
+        self.assertEqual(enabled.json()["url"], ORIGIN + "/")
+        self.assertEqual((await self.local.get("/api/remote-phone/qr")).status_code, 200)
+
     async def test_password_attempts_are_rate_limited(self):
         await self.enable_phone()
         for _ in range(5):
@@ -196,3 +269,24 @@ class RemotePhoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limited.status_code, 429)
         self.assertEqual(limited.headers["retry-after"], "600")
         self.assertNotIn("set-cookie", limited.headers)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows power API")
+class PhoneSleepGuardTests(unittest.TestCase):
+    def test_sleep_hold_releases_on_battery_and_after_disconnect(self):
+        from remote_phone import _maintain_awake
+
+        kernel = MagicMock()
+        finished = MagicMock()
+        finished.is_set.side_effect = [False, False, False, True]
+        power_states = iter((1, 0, 1))
+
+        def read_power(pointer):
+            pointer._obj.ac = next(power_states)
+            return True
+
+        kernel.GetSystemPowerStatus.side_effect = read_power
+        with patch("ctypes.WinDLL", return_value=kernel):
+            _maintain_awake(lambda: True, finished)
+        self.assertEqual([call.args[0] for call in kernel.SetThreadExecutionState.call_args_list],
+                         [0x80000001, 0x80000000, 0x80000001, 0x80000000])

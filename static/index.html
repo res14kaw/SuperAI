@@ -140,7 +140,7 @@
 
       <div class="columns">
         <main class="conversation" id="conversation" aria-label="Conversation">
-          <div id="scroll-area" class="scroll-area">
+          <div id="scroll-area" class="scroll-area" data-mobile-chat-gesture>
             <section id="welcome" class="welcome" aria-labelledby="welcome-title">
               <div class="welcome-mark"><img src="/static/logo.svg" alt="" width="42" height="42"></div>
               <h2 id="welcome-title">What would you like to do?</h2>
@@ -277,6 +277,20 @@
           <section class="workbench-aider" id="workbench-aider" aria-label="Local Aider" hidden></section>
         </aside>
       </div>
+      <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation">
+        <button id="mobile-nav-chats" data-mobile-nav="chats" type="button" aria-controls="chat-sidebar" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="#icon-chat"></use></svg><span>Chats</span>
+        </button>
+        <button id="mobile-nav-tools" data-mobile-nav="tools" type="button" aria-controls="dialog" aria-haspopup="dialog" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="#icon-bolt"></use></svg><span>1-Tap Tools</span>
+        </button>
+        <button id="mobile-nav-workbench" data-mobile-nav="workbench" type="button" aria-controls="workspace" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="#icon-panel"></use></svg><span>Workbench</span>
+        </button>
+        <button id="mobile-nav-settings" data-mobile-nav="settings" type="button" aria-controls="dialog" aria-haspopup="dialog" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="#icon-settings"></use></svg><span>Settings</span>
+        </button>
+      </nav>
     </div>
   </div>
 

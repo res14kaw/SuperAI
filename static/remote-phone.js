@@ -11,6 +11,10 @@ export function createRemotePhoneSettings({ api, element, button, field }) {
   toggle.setAttribute('aria-checked', 'false');
   const title = element('h3', { id: 'phone-settings-title', textContent: 'Remote Phone Access (Tailscale)' });
   const status = element('p', { role: 'status', textContent: 'Checking Tailscale…' });
+  const retry = button('Check Tailscale again');
+  const dnsSettings = element('a', { href: 'https://console.tailscale.com/admin/dns', target: '_blank',
+    rel: 'noopener noreferrer', textContent: 'Open Tailscale DNS settings' });
+  const httpsSetup = element('div', { className: 'form-actions', hidden: true }, dnsSettings, retry);
   const error = element('p', { className: 'dialog-error', role: 'alert' });
   const password = element('input', {
     type: 'password', autocomplete: 'new-password', minLength: 8, maxLength: 128, required: true,
@@ -20,18 +24,32 @@ export function createRemotePhoneSettings({ api, element, button, field }) {
   const form = element('form', { className: 'dialog-form', method: 'post' },
     field('Remote Access PIN / Password', password, 'Use at least 8 digits or characters.'),
     element('div', { className: 'form-actions' }, save));
+  const keepAwake = element('input', { type: 'checkbox' });
+  const awake = element('label', { className: 'checkbox-field' }, keepAwake,
+    element('span', { textContent: 'Keep laptop awake while phone connected' }));
+  const awakeNote = element('p', { className: 'dialog-note', textContent: 'Applies on AC power while a signed-in phone has SuperAI open.' });
   const link = element('a', { target: '_blank', rel: 'noopener noreferrer' });
-  const qr = element('img', { alt: 'QR code for the private SuperAI address', width: 160, height: 160 });
-  const address = element('div', { className: 'phone-address', hidden: true }, link, qr);
-  section.append(element('div', { className: 'phone-settings-header' }, title, toggle), status, form, address, error);
+  const qr = element('img', { alt: 'iPhone Setup QR Code', width: 160, height: 160 });
+  const instructions = element('ol', { className: 'phone-install-steps' },
+    element('li', { textContent: 'Scan the QR code with iPhone Camera while connected to Tailscale.' }),
+    element('li', { textContent: 'Open the link in Safari and sign in with your remote PIN or password.' }),
+    element('li', { textContent: 'Tap Share, then Add to Home Screen. Turn on Open as Web App and tap Add.' }));
+  const address = element('div', { className: 'phone-address', hidden: true },
+    element('h4', { textContent: 'iPhone Setup QR Code' }), qr, link, instructions);
+  section.append(element('div', { className: 'phone-settings-header' }, title, toggle), status, httpsSetup, form,
+    awake, awakeNote, address, error);
 
   let state;
   let busy = true;
   function render() {
-    toggle.disabled = busy || !state || !state.enabled && !(state.configured && state.ready);
+    toggle.disabled = busy || !state || !state.enabled && !(state.configured && state.ready && state.https_ready !== false);
+    retry.disabled = busy;
     save.disabled = busy;
     password.disabled = busy;
+    keepAwake.disabled = busy || !state?.awake_supported;
+    keepAwake.checked = state?.keep_awake === true;
     if (!state) return;
+    httpsSetup.hidden = state.https_ready !== false;
     toggle.textContent = state.enabled ? 'On' : 'Off';
     toggle.setAttribute('aria-checked', String(state.enabled));
     status.textContent = state.detail || (state.active
@@ -76,6 +94,8 @@ export function createRemotePhoneSettings({ api, element, button, field }) {
   }
 
   toggle.addEventListener('click', () => void load({ enabled: !state.enabled }));
+  retry.addEventListener('click', () => void load());
+  keepAwake.addEventListener('change', () => void load({ keep_awake: keepAwake.checked }));
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     if (!busy) void load({ password: password.value });

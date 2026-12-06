@@ -8,8 +8,10 @@ from contextlib import contextmanager
 from heapq import nlargest
 from pathlib import Path
 from threading import RLock
+from typing import Literal
 from unicodedata import category, normalize
 
+from chat_sync import ChatChange
 from local_state import DEFAULT_MODEL
 
 DEFAULT_SETTINGS = {
@@ -147,6 +149,7 @@ _HISTORY_FTS_REBUILD = (
 )
 _SCRUB_VERSION = 1
 _SCRUB_METADATA = "sensitive_scrub_version"
+_CHAT_CHANGE_LIMIT = 32
 _STOP_WORDS = frozenset(["a", "an", "and", "are", "can", "could", "do", "does", "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "me", "of", "on", "or", "our", "please", "should", "show", "tell", "than", "that", "the", "their", "them", "there", "these", "they", "this", "to", "up", "use", "was", "were", "what", "when", "where", "which", "who", "will", "with", "would", "you", "your"])
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}")
@@ -247,17 +250,22 @@ def _rank_document_chunks(conn, thread_id, terms, bigrams, limit):
 
 
 class Database:
-    def __init__(self, path, *, redact: Callable[[str], str] = str):
+    def __init__(self, path, *, redact: Callable[[str], str] = str,
+                 chat_sync: Callable[[tuple[ChatChange, ...]], None] | None = None):
         if str(path) != ":memory:":
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._redact = redact
+        self._chat_sync = chat_sync
+        self._chat_changes: dict[int | None, ChatChange] = {}
         self._connection = open_database(path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._history_fts = self._chunk_fts = False
         try:
             self.ensure_schema()
+            if self._chat_sync is not None:
+                self._install_chat_notifications()
         except Exception:
             self._connection.close()
             raise
@@ -297,8 +305,48 @@ class Database:
 
     @contextmanager
     def _transaction(self):
-        with self._lock, self._connection:
-            yield self._connection
+        with self._lock:
+            try:
+                with self._connection:
+                    yield self._connection
+                if self._chat_sync is not None and self._chat_changes:
+                    self._chat_sync(tuple(self._chat_changes.values()))
+            finally:
+                self._chat_changes.clear()
+
+    def _install_chat_notifications(self):
+        # TEMP triggers observe every app writer without modifying the database
+        # schema exported by backups. Publish their data only after commit.
+        self._connection.create_function("superai_chat_change", 3, self._record_chat_change)
+        tracked = (("threads", "thread", "id"), ("messages", "message", "thread_id"),
+                   ("documents", "thread", "thread_id"), ("projects", "project", None))
+        for table, kind, id_column in tracked:
+            for action, row in (("insert", "new"), ("update", "new"), ("delete", "old")):
+                identifier = f"{row}.{id_column}" if id_column else "NULL"
+                deleted = int(table == "threads" and action == "delete")
+                self._connection.execute(  # nosec B608 - trigger names and expressions are fixed above
+                    f"CREATE TEMP TRIGGER chat_sync_{table}_{action} AFTER {action} ON main.{table} "
+                    f"BEGIN SELECT superai_chat_change('{kind}',{identifier},{deleted}); END"
+                )
+
+    def _record_chat_change(self, kind: Literal["thread", "message", "project"],
+                            thread_id: int | None, deleted: int) -> None:
+        changes = self._chat_changes
+        if changes.get(None, {}).get("kind") == "reset":
+            return
+        previous = changes.get(thread_id)
+        if previous and (previous.get("deleted") or (previous["kind"] == "message" and kind == "thread" and not deleted)):
+            return
+        if thread_id not in changes and len(changes) >= _CHAT_CHANGE_LIMIT:
+            changes.clear()
+            changes[None] = {"kind": "reset"}
+            return
+        change: ChatChange = {"kind": kind}
+        if thread_id is not None:
+            change["thread_id"] = thread_id
+        if deleted:
+            change["deleted"] = True
+        changes[thread_id] = change
 
     def close(self):
         with self._lock:
@@ -391,6 +439,13 @@ class Database:
         with self._transaction() as conn:
             row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
             return _thread_record(row) if row is not None else None
+
+    def thread_snapshot(self, thread_id):
+        with self._lock:
+            thread = self.get_thread(thread_id)
+            if thread is None:
+                return None
+            return {"thread": thread, "messages": self.list_messages(thread_id), "documents": self.list_documents(thread_id)}
 
     def update_thread(self, thread_id, title=None, *, project_id=_UNSET):
         if title is not None:
