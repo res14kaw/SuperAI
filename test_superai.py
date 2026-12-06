@@ -346,6 +346,65 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 201)
         return f"/api/threads/{response.json()['id']}"
 
+    async def test_chat_branch_preserves_private_context_and_original(self):
+        project = (await self.client.post("/api/projects", json={"name": "Branch review"})).json()
+        thread = (await self.client.post("/api/threads", json={"title": "Project", "project_id": project["id"]})).json()
+        identifier = thread["id"]
+        db = self.app.state.db
+        db.add_document(identifier, "notes.md", ["Project branch has a ready checklist."])
+        db.add_message(identifier, "system", "Project notes.")
+        user = db.add_message(identifier, "user", "Original request.")
+        reply = db.add_message(identifier, "assistant", "Original reply.")
+        db.add_message(identifier, "user", "A later turn stays in the original.")
+        db.lock_private_thread(identifier)
+        db.quarantine_thread(identifier)
+        db.set_cloud_override(identifier)
+
+        def endpoint(message_id):
+            return f"/api/threads/{identifier}/messages/{message_id}/branch"
+
+        edited = await self.client.post(endpoint(user["id"]), json={"action": "edit", "content": "Edited request."})
+        self.assertEqual(edited.status_code, 201, edited.text)
+        branch = edited.json()["thread"]
+        self.assertEqual(branch["project_id"], project["id"])
+        self.assertTrue(branch["private_locked"])
+        self.assertTrue(branch["quarantined"])
+        self.assertFalse(branch["cloud_override"])
+        self.assertEqual(edited.json()["prompt"], "Edited request.")
+        self.assertEqual([entry["content"] for entry in db.list_messages(branch["id"])], ["Project notes."])
+        self.assertEqual(db.list_documents(branch["id"])[0]["name"], "notes.md")
+        self.assertEqual(db.retrieve(branch["id"], "checklist")[0]["name"], "notes.md")
+
+        regenerated = (await self.client.post(endpoint(reply["id"]), json={"action": "regenerate"})).json()
+        self.assertEqual(regenerated["prompt"], "Original request.")
+        amended = (await self.client.post(endpoint(reply["id"]), json={"action": "edit", "content": "Corrected reply."})).json()
+        self.assertEqual(db.list_messages(amended["thread"]["id"])[-1]["content"], "Corrected reply.")
+        self.assertEqual(len(db.list_messages(identifier)), 4)
+        cross_thread = await self.client.post(
+            f"/api/threads/{branch['id']}/messages/{reply['id']}/branch", json={"action": "branch"},
+        )
+        self.assertEqual(cross_thread.status_code, 404)
+        async with self.app.state.generation:
+            blocked = await self.client.post(endpoint(reply["id"]), json={"action": "branch"})
+        self.assertEqual(blocked.status_code, 409)
+
+    async def test_regenerating_a_screen_snap_reuses_original_capture(self):
+        path = await self.make_thread()
+        identifier = int(path.rsplit("/", 1)[-1])
+        db = self.app.state.db
+        capture = {"kind": "snap_screen", "capture_path": "screen-captures/branch.png"}
+        db.lock_private_thread(identifier)
+        db.add_message(identifier, "user", "Review this screen.", sources=[capture])
+        reply = db.add_message(identifier, "assistant", "Screen description.")
+        result = (await self.client.post(f"{path}/messages/{reply['id']}/branch",
+                                         json={"action": "regenerate"})).json()
+        self.assertIsNone(result["prompt"])
+        self.assertTrue(result["thread"]["private_locked"])
+        user, assistant = db.list_messages(result["thread"]["id"])
+        self.assertEqual(user["sources"], [capture])
+        self.assertEqual(assistant["id"], result["resume_id"])
+        self.assertTrue(assistant["interrupted"])
+
     async def test_studio_photo_routes_keep_uploads_private_and_serve_media(self):
         source = BytesIO()
         Image.new("RGB", (80, 100), "#1c6486").save(source, format="PNG")

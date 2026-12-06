@@ -28,7 +28,7 @@ if errorlevel 1 goto failed
 if errorlevel 1 goto failed
 
 :launch
-rem The native launcher handles desktop authentication and the Ctrl+Shift+Space listener.
+rem The native launcher starts the backend, which creates the rolling vault snapshot.
 ".venv\Scripts\python.exe" launcher.py %*
 if errorlevel 1 goto failed
 exit /b 0

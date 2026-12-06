@@ -20,6 +20,9 @@ upgrade-snapshots/
 /ollama-runtime/
 /package-wheels/
 /runtime/
+/SuperAI_Local.cer
+/dist/
+/build/
 /voice/
 /.connections.lock
 /desktop-window.json
@@ -27,6 +30,7 @@ upgrade-snapshots/
 /quick-bar-alt-space
 /server-identity.json
 /*.log
+/native-desktop.log.*
 .env
 .env.*
 .pytest_cache/

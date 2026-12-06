@@ -18,8 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import qrcode
-from qrcode.image.svg import SvgPathFillImage
 from starlette.requests import HTTPConnection
 
 TARGET = "http://127.0.0.1:8000"
@@ -322,5 +320,8 @@ class RemotePhone:
         with self._lock:
             if not self._verify_cached():
                 raise PhoneAccessError("Enable private phone access before rendering its QR code.")
+            import qrcode
+            from qrcode.image.svg import SvgPathFillImage
+
             qr = qrcode.make(f"https://{self._settings.host}/", image_factory=SvgPathFillImage)
             return qr.to_string()

@@ -171,7 +171,9 @@ def _profile_sid(stack: ExitStack):
 
 def _runtime(root: Path) -> Path:
     local = Path(os.environ["LOCALAPPDATA"]) / "SuperAI" / "runtime"
-    base = Path(sys.base_prefix)
+    from local_state import python_installation
+
+    base = python_installation()
     layout = hashlib.sha256(os.fsencode(str(base))).hexdigest()[:10]
     version = ".".join(str(part) for part in sys.version_info[:3])
     runtime = (local / f"python-{version}-{layout}").resolve()

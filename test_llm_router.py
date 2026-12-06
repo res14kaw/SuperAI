@@ -19,7 +19,7 @@ from connection_providers import (
     validate_cloud_config,
 )
 from connections_hub import ConnectionsHub
-from llm_router import stream_cascade
+from llm_router import CloudHTTPPool, stream_cascade
 
 PUBLIC_MESSAGES = [{"role": "system", "content": "You are SuperAI."}, {"role": "user", "content": "Write a haiku."}]
 ACCOUNT = "a" * 32
@@ -299,6 +299,116 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 1)
         self.assertIn("redirected", str(frames))
         self.assertEqual(frames[-1][1]["provider"], "ollama")
+
+    async def test_http2_pool_reuses_provider_client_does_not_share_origins_or_cookies(self):
+        requests = []
+
+        def responder(request):
+            requests.append(request)
+            if request.headers["host"] == "generativelanguage.googleapis.com":
+                response = provider_stream(sse_text("Google answer"), b"data: [DONE]\n\n")
+                response.headers["set-cookie"] = "upstream=fixture; Path=/"
+                return response
+            return provider_stream(sse_text("OpenRouter answer"), b"data: [DONE]\n\n")
+
+        pool = CloudHTTPPool()
+        self.addAsyncCleanup(pool.aclose)
+        with http_fixture(responder) as (resolve, client):
+            for key in ("fixture_first_key", "fixture_second_key"):
+                frames = await self.run_router([cloud("gemini", api_key=key)], cloud_pool=pool)
+                self.assertEqual(frames[-1][1]["provider"], "gemini")
+            await self.run_router([cloud("openrouter")], cloud_pool=pool)
+            self.assertEqual(client.call_count, 2)
+            self.assertTrue(all(call.kwargs["http2"] for call in client.call_args_list))
+            self.assertEqual(resolve.call_count, 3)
+
+        self.assertEqual([request.headers.get("cookie") for request in requests], [None] * 3)
+        self.assertEqual([request.headers["authorization"] for request in requests], [
+            "Bearer fixture_first_key", "Bearer fixture_second_key", "Bearer fixture_openrouter_credential",
+        ])
+        self.assertEqual({request.url.host for request in requests}, {"8.8.8.8"})
+        opened = list(pool._clients.values())
+        await pool.aclose()
+        self.assertTrue(all(client.is_closed for client in opened))
+
+    async def test_rate_limit_cascades_without_cycling_provider_keys_until_retry_after(self):
+        requests = []
+
+        def responder(request):
+            requests.append(request)
+            if request.headers["host"] == "api.groq.com":
+                return httpx.Response(429, headers={"Retry-After": "45"})
+            return provider_stream(sse_text("Fallback answer"), b"data: [DONE]\n\n")
+
+        pool = CloudHTTPPool()
+        self.addAsyncCleanup(pool.aclose)
+        candidates = [cloud("groq", 1), cloud("groq", 2, api_key="fixture_backup_groq_key"), cloud("openrouter", 3)]
+        with http_fixture(responder), patch("llm_router.time") as clock:
+            now = 100
+            clock.monotonic.side_effect = lambda: now
+            first = await self.run_router(candidates, cloud_pool=pool)
+            now = 144
+            during = await self.run_router(candidates, cloud_pool=pool)
+            now = 145
+            after = await self.run_router(candidates, cloud_pool=pool)
+        self.assertEqual([body["provider"] for event, body in first if event == "route"], ["groq", "openrouter"])
+        self.assertEqual([body["provider"] for event, body in during if event == "route"], ["openrouter"])
+        self.assertEqual([body["provider"] for event, body in after if event == "route"], ["groq", "openrouter"])
+        self.assertNotIn("Bearer fixture_backup_groq_key", [request.headers["authorization"] for request in requests])
+
+    async def test_rejected_key_can_fail_over_to_another_saved_key(self):
+        tested = []
+        pool = CloudHTTPPool()
+        self.addAsyncCleanup(pool.aclose)
+
+        def responder(request):
+            tested.append(request.headers["authorization"])
+            if request.headers["authorization"] == "Bearer fixture_groq_credential":
+                return httpx.Response(401)
+            return provider_stream(sse_text("Authorized answer"), b"data: [DONE]\n\n")
+
+        primary = cloud("groq", 1)
+        secondary = cloud("groq", 2, api_key="fixture_backup_groq_key")
+        with http_fixture(responder) as (_, client):
+            frames = await self.run_router([primary, primary, secondary], cloud_pool=pool)
+            client.assert_called_once()
+        self.assertEqual(tested, ["Bearer fixture_groq_credential", "Bearer fixture_backup_groq_key"])
+        self.assertEqual(frames[-1][1]["provider"], "groq")
+
+    async def test_default_pool_order_routes_trial_only_cerebras_and_skips_mistral(self):
+        requests = []
+        pool = CloudHTTPPool()
+        self.addAsyncCleanup(pool.aclose)
+
+        def responder(request):
+            requests.append(request)
+            return httpx.Response(402) if request.headers["host"] == "api.cerebras.ai" else httpx.Response(429)
+
+        with http_fixture(responder):
+            frames = await self.run_router([
+                cloud("cloudflare"), cloud("mistral"), cloud("groq"), cloud("huggingface"),
+                cloud("cerebras"), cloud("openrouter"), cloud("gemini"),
+            ], cloud_pool=pool)
+            await self.run_router([cloud("cerebras")], cloud_pool=pool, private=True)
+        self.assertEqual([body["provider"] for event, body in frames if event == "route"],
+                         ["gemini", "openrouter", "cerebras", "groq", "huggingface", "cloudflare", "ollama"])
+        cerebras = requests[2]
+        self.assertEqual(cerebras.url.path, "/v1/chat/completions")
+        self.assertEqual(cerebras.extensions["sni_hostname"], "api.cerebras.ai")
+        self.assertEqual(json.loads(cerebras.content)["model"], "gpt-oss-120b")
+        self.assertEqual(len(requests), 6)
+
+    def test_cerebras_trial_catalog_filters_other_models_and_mistral_is_unavailable(self):
+        catalog = catalog_response({"data": [{"id": "qwen-3.8-27b"}, {"id": "future-paid-only"}]})
+        with patch("connection_providers.request_http", return_value=catalog) as request:
+            models = cloud_model_catalog(catalog_config("cerebras"), refresh=True)
+        self.assertEqual(models.models, ("qwen-3.8-27b",))
+        self.assertEqual(request.call_args.args[:2], ("GET", "https://api.cerebras.ai/v1/models"))
+        self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer fixture_cerebras_credential")
+        with self.assertRaisesRegex(ConnectionError, "Free mode"):
+            catalog_config("mistral")
+        with self.assertRaisesRegex(ConnectionError, "free-tier preset"):
+            catalog_config("custom", endpoint="https://api.mistral.ai/v1")
 
     async def test_cancelling_a_provider_stream_closes_response_body(self):
         response = provider_stream(sse_text("First token."), b"data: [DONE]\n\n")

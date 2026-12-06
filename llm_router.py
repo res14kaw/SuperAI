@@ -5,7 +5,11 @@ import json
 import time
 from collections import deque
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
+from datetime import UTC
+from email.utils import parsedate_to_datetime
+from functools import partial
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx
@@ -24,6 +28,7 @@ from privacy import SafeStream, SecretRedactor
 from web_tools import _resolve_public
 
 _MODES = frozenset({"auto", "turbo"})
+_FLAGSHIP_POOL = ("gemini", "openrouter", "cerebras", "groq", "mistral", "huggingface", "cloudflare")
 _STUDIO_POOL = ("gemini", "openrouter", "huggingface", "cloudflare")
 _PREFERRED_WITHOUT_GROQ = frozenset({"gemini", "openrouter"})
 _TEXT_ROLES = frozenset({"system", "user", "assistant"})
@@ -32,15 +37,81 @@ _MAX_STREAM_BYTES = 3 * 1024 * 1024
 _MAX_SSE_FRAME = 512 * 1024
 _MAX_TOKENS = 2048
 _PROVIDER_TIMEOUT = 75
+_DEFAULT_RATE_LIMIT_WAIT = 60
+_MAX_RATE_LIMIT_WAIT = 86_400
+_BILLING_WAIT = 300
 _LATENCIES = {}
 
 
 class CloudFailure(RuntimeError):
     """A provider failure described without upstream messages or credentials."""
 
-    def __init__(self, message, *, model_unavailable=False):
+    def __init__(self, message, *, model_unavailable=False, cooldown: float = 0):
         super().__init__(message)
         self.model_unavailable = model_unavailable
+        self.cooldown = cooldown
+
+
+class _NoProviderCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+
+class CloudHTTPPool:
+    """Own pooled HTTPS clients for the lifetime of one app event loop."""
+
+    def __init__(self):
+        self._clients: dict[tuple[str, int], httpx.AsyncClient] = {}
+        self._cooldowns: dict[str, float] = {}
+        self._closed = False
+
+    def client(self, host: str, port: int) -> httpx.AsyncClient:
+        if self._closed:
+            raise CloudFailure("the cloud connection pool is shutting down")
+        origin = (host, port)
+        if origin not in self._clients:
+            # The request URL is a pinned IP. Separate clients keep TLS sessions
+            # isolated when different providers resolve to the same IP.
+            self._clients[origin] = httpx.AsyncClient(
+                timeout=httpx.Timeout(24, connect=4), trust_env=False, follow_redirects=False, http2=True,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=90),
+                cookies=CookieJar(policy=_NoProviderCookies()),
+            )
+        return self._clients[origin]
+
+    def cooling_down(self, scope: str) -> bool:
+        until = self._cooldowns.get(scope, 0)
+        if until > time.monotonic():
+            return True
+        self._cooldowns.pop(scope, None)
+        return False
+
+    def defer(self, scope: str, seconds: float) -> None:
+        if len(self._cooldowns) >= 64 and scope not in self._cooldowns:
+            for key in list(self._cooldowns):
+                if not self.cooling_down(key):
+                    break
+            else:
+                return
+        self._cooldowns[scope] = max(self._cooldowns.get(scope, 0), time.monotonic() + seconds)
+
+    async def aclose(self) -> None:
+        self._closed = True
+        clients = list(self._clients.values())
+        self._clients.clear()
+        await asyncio.gather(*(client.aclose() for client in clients))
+
+
+@asynccontextmanager
+async def _provider_client(host, port, pool):
+    # Custom addresses can change arbitrarily. Keep their transport bounded to
+    # the request and revalidate public DNS before sending any prompt or key.
+    if pool is None:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(24, connect=4), trust_env=False,
+                                     follow_redirects=False, http2=False) as client:
+            yield client
+    else:
+        yield pool.client(host, port)
 
 
 def _public_input(messages, redactor):
@@ -66,8 +137,9 @@ def _public_input(messages, redactor):
     return result if any(item["role"] == "user" and item["content"].strip() for item in result) else None
 
 
-def _ordered_providers(providers, mode):
+def _ordered_providers(providers, mode, *, flagship=False):
     configured = []
+    seen = set()
     for record in providers or ():
         if (not isinstance(record, dict) or record.get("enabled", True) is not True
                 or record.get("free_plan_confirmed") is not True):
@@ -76,10 +148,17 @@ def _ordered_providers(providers, mode):
             config = validate_cloud_config({key: record[key] for key in CLOUD_FIELDS & record.keys()}, require_eligible=False)
         except (ConnectionError, TypeError):
             continue
+        identity = (config["provider"], config.get("endpoint"), config.get("account_id"), config["api_key"], config["model"])
+        if identity in seen:
+            continue
+        seen.add(identity)
         config["id"] = str(record.get("id") or config["provider"])
         configured.append(config)
     if mode == "turbo":
         return sorted(configured, key=lambda item: (_LATENCIES.get(item["id"], float("inf")), item["priority"]))
+    if flagship:
+        order = {provider: index for index, provider in enumerate(_FLAGSHIP_POOL)}
+        return sorted(configured, key=lambda item: (item["priority"], order.get(item["provider"], len(order))))
     if any(item["provider"] == "huggingface" for item in configured):
         return sorted(configured, key=lambda item: (
             _STUDIO_POOL.index(item["provider"]) if item["provider"] in _STUDIO_POOL else len(_STUDIO_POOL),
@@ -104,13 +183,30 @@ def _record_latency(identifier, elapsed):
     _LATENCIES[identifier] = 0.7 * previous + 0.3 * elapsed
 
 
-def _status_failure(status, *, model_unavailable=False):
+def _rate_limit_wait(retry_after: str) -> float:
+    retry_after = retry_after.strip()
+    if retry_after.isascii() and retry_after.isdecimal():
+        if len(retry_after) > 5:
+            return _MAX_RATE_LIMIT_WAIT
+        seconds = float(retry_after)
+    else:
+        try:
+            resume = parsedate_to_datetime(retry_after)
+            if resume.tzinfo is None:
+                resume = resume.replace(tzinfo=UTC)
+            seconds = resume.timestamp() - time.time()
+        except (ValueError, OverflowError, OSError):
+            return _DEFAULT_RATE_LIMIT_WAIT
+    return max(1, min(seconds, _MAX_RATE_LIMIT_WAIT))
+
+
+def _status_failure(status, *, model_unavailable=False, retry_after=""):
     if model_unavailable or status in {404, 410}:
         return CloudFailure("the selected model is unavailable", model_unavailable=True)
     if status == 429:
-        return CloudFailure("its rate limit or free quota was reached")
+        return CloudFailure("its rate limit or free quota was reached", cooldown=_rate_limit_wait(retry_after))
     if status == 402:
-        return CloudFailure("the provider requested billing or credits")
+        return CloudFailure("the provider requested billing or credits", cooldown=_BILLING_WAIT)
     if status in {401, 403}:
         return CloudFailure("the API key or free-tier access was rejected")
     if 300 <= status < 400:
@@ -234,7 +330,7 @@ async def _response_tokens(response, native):
         raise CloudFailure("the provider returned no text")
 
 
-async def _stream_provider(config, messages, temperature):
+async def _stream_provider(config, messages, temperature, *, pool=None):
     provider = config["provider"]
     native = provider == "cloudflare"
     payload = {"messages": messages, "stream": True}
@@ -257,13 +353,13 @@ async def _stream_provider(config, messages, temperature):
         target = url.copy_with(host=str(address))
         try:
             async with (
-                httpx.AsyncClient(timeout=httpx.Timeout(24, connect=4), trust_env=False,
-                                  follow_redirects=False, http2=False) as client,
+                _provider_client(host, port, None if provider == "custom" else pool) as client,
                 client.stream("POST", target, headers=headers, json=payload,
                               extensions={"sni_hostname": host}) as response,
             ):
                 if not response.is_success:
-                    raise _status_failure(response.status_code, model_unavailable=await _model_error(response))
+                    raise _status_failure(response.status_code, model_unavailable=await _model_error(response),
+                                          retry_after=response.headers.get("retry-after", ""))
                 async for token in _response_tokens(response, native):
                     yield token
                 return
@@ -277,23 +373,29 @@ async def _stream_provider(config, messages, temperature):
 
 
 async def stream_cascade(messages, providers, local_stream, *, mode, private, allow_cloud, temperature=0.6,
-                         local_model="", secret_values=(), cloud_attempt=None) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+                         local_model="", secret_values=(), cloud_attempt=None,
+                         cloud_pool: CloudHTTPPool | None = None) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     """Yield route/token/reset/warning/done events. The caller owns privacy assessment and local prompting."""
     candidates = []
     if private is False and allow_cloud is True and isinstance(mode, str) and mode in _MODES:
-        candidates = _ordered_providers(providers, mode)
+        candidates = _ordered_providers(providers, mode, flagship=cloud_pool is not None)
     hidden = {secret for secret in secret_values if isinstance(secret, str) and secret}
     hidden.update(item["api_key"] for item in candidates)
     redactor = SecretRedactor(hidden)
     public = _public_input(messages, redactor) if candidates else None
     providers_present = {candidate["provider"] for candidate in candidates}
-    if (public is not None and "huggingface" not in providers_present and providers_present & _PREFERRED_WITHOUT_GROQ
+    if (cloud_pool is None and public is not None and "huggingface" not in providers_present and providers_present & _PREFERRED_WITHOUT_GROQ
             and providers_present - _PREFERRED_WITHOUT_GROQ):
         await _prefer_groq_alternatives(candidates)
-    attempt = cloud_attempt or _stream_provider
+    attempt = cloud_attempt or (partial(_stream_provider, pool=cloud_pool) if cloud_pool is not None else _stream_provider)
+    deferred = set()
     pending: deque[tuple[dict[str, Any], str | None]] = deque((candidate, None) for candidate in candidates if public is not None)
     while pending:
         candidate, replacement = pending.popleft()
+        provider = candidate["provider"]
+        scope = candidate["endpoint"] if provider == "custom" else provider
+        if scope in deferred or (cloud_pool is not None and cloud_pool.cooling_down(scope)):
+            continue
         selected = replacement or (candidate["resolved_model"] if "resolved_model" in candidate
                                    else await asyncio.to_thread(resolve_cloud_model, candidate))
         if selected is None:
@@ -303,7 +405,8 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
             if replacement is None:
                 yield "warning", {"message": "The saved model is unavailable. Trying a verified free model from this provider."}
             candidate = {**candidate, "model": selected}
-        provider = candidate["provider"]
+        if cloud_pool is not None and cloud_pool.cooling_down(scope):
+            continue
         route = {"provider": provider, "label": CLOUD_PRESETS[provider]["label"], "model": candidate["model"]}
         yield "route", route
         redact = SafeStream(redactor)
@@ -333,6 +436,10 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
                 yield "reset", {"provider": provider}
             if isinstance(exc, CloudFailure):
                 reason = str(exc)
+                if exc.cooldown:
+                    deferred.add(scope)
+                    if cloud_pool is not None:
+                        cloud_pool.defer(scope, exc.cooldown)
             elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
                 reason = "the provider timed out"
             else:

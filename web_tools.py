@@ -7,7 +7,6 @@ import time
 from xml.etree.ElementTree import ParseError
 
 import httpx
-from bs4 import BeautifulSoup
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException
 from defusedxml import ElementTree
@@ -200,6 +199,8 @@ def _extract_text(payload, url, hostname):
     body, content_type, encoding = payload
     title = hostname
     if content_type in _HTML_TYPES:
+        from bs4 import BeautifulSoup
+
         page = BeautifulSoup(body, "html.parser", from_encoding=encoding)
         if page.title:
             title = page.title.get_text(" ", strip=True) or title

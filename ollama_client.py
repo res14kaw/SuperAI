@@ -1,9 +1,11 @@
 """The local Ollama protocol and the model memory budget."""
 
+import asyncio
 import ctypes
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import httpx
@@ -218,6 +220,34 @@ class Ollama:
         models = await self.model_list()
         installed = _installed_model(models, model)
         return _fit_budget(installed, models, await self._local_details(model), context)
+
+    async def prewarm_local(self, context: int, *, preferred: str = DEFAULT_MODEL,
+                            still_idle: Callable[[], bool] | None = None) -> bool:
+        """Warm one installed chat model while the workstation is idle."""
+        if still_idle is not None and not still_idle():
+            return False
+        try:
+            async with asyncio.timeout(12):
+                models = await self.model_list()
+                if any(item.get("loaded_size") for item in models):
+                    return False
+                for model in dict.fromkeys((preferred, DEFAULT_MODEL)):
+                    try:
+                        installed = _installed_model(models, model)
+                        details = await self._local_details(model)
+                        capabilities = details.get("capabilities")
+                        if isinstance(capabilities, list) and "completion" not in capabilities:
+                            continue
+                        budget = _fit_budget(installed, models, details, max(2048, min(context, 8192)))
+                    except OllamaError:
+                        continue
+                    if (await self.get("/api/ps")).get("models") != [] or (still_idle is not None and not still_idle()):
+                        return False
+                    payload = self.chat_payload(model, [], {"temperature": 0.6, "num_ctx": budget}, stream=False)
+                    return (await self.request("POST", "/api/chat", payload)).get("done") is True
+        except (OllamaError, TimeoutError):
+            pass
+        return False
 
     async def select_local_model(self, requested_model: str, requested_context: int) -> LocalModelChoice:
         """Find a model for this generation without changing the saved selection."""

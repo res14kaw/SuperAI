@@ -24,13 +24,16 @@ from local_state import (
     APP_URL,
     DEFAULT_MODEL,
     LEGACY_STATE_DIR,
+    NATIVE_EXECUTABLE,
     PROJECT_DIR,
     STANDALONE_INSTALL,
     STATE_DIR,
     VOICE_MODEL,
     VOICE_MODEL_NAME,
+    python_installation,
 )
 from model_download import model_progress, stage_default_blob
+from native_instance import signal_existing_native
 from quick_bar import (
     bind_desktop,
     browser_executables,
@@ -284,6 +287,13 @@ def unpack_voice(asset):
 
 
 def provision_voice():
+    from whisper_mic import WhisperUnavailable, provision_whisper
+
+    try:
+        if provision_whisper():
+            print("Offline Whisper dictation is ready.", flush=True)
+    except (OSError, WhisperUnavailable):
+        print("Whisper setup could not finish. The installed dictation fallback is still available.", flush=True)
     if VOICE_MODEL.is_dir():
         return
     print("Preparing offline English dictation…", flush=True)
@@ -315,7 +325,15 @@ def _build_identity():
 
 
 def _backend():
-    images = {Path(sys.executable).resolve(), Path(getattr(sys, "_base_executable", sys.executable)).resolve()}
+    images = {Path(sys.executable).resolve(), Path(getattr(sys, "_base_executable", sys.executable)).resolve(),
+              NATIVE_EXECUTABLE.resolve(), (PROJECT_DIR / ".venv" / "Scripts" / "pythonw.exe").resolve(),
+              (PROJECT_DIR / ".venv" / "Scripts" / "python.exe").resolve()}
+    try:
+        runtime = python_installation()
+    except OSError:
+        pass
+    else:
+        images.update((runtime / name).resolve() for name in ("python.exe", "pythonw.exe"))
     return verified_backend(STATE_DIR, PROJECT_DIR, APP_PORT, images)
 
 
@@ -477,6 +495,8 @@ def _start_quick_bar():
 
 def activate_desktop():
     """Handle a keypress without running package installation or opening a second app window."""
+    if signal_existing_native():
+        return
     with launcher_lock("Launch", 0) as acquired:
         if not acquired:
             return
@@ -518,6 +538,9 @@ def _configure_launch(args, launch_token, resources):
             print("The SuperAI backend is stopped.", flush=True)
             return None, False
         if not args.no_browser and not args.debug_desktop:
+            if not args.repair and not args.resume_model_ranges and signal_existing_native():
+                print("SuperAI is running in its native window.", flush=True)
+                return None, False
             if args.alt_space is not None:
                 configure_alt_space(STATE_DIR, args.alt_space)
             _start_quick_bar()

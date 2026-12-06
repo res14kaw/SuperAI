@@ -1,12 +1,16 @@
 import { requireSession } from './session.js';
 
 const SAMPLE_RATE = 16000;
+let preferBrowserOnce = false;
 
 async function toWav(blob) {
   const context = new AudioContext();
   let samples;
   try {
     const audio = await context.decodeAudioData(await blob.arrayBuffer());
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0 || audio.duration > 90) {
+      throw new Error('Record up to 90 seconds of microphone audio.');
+    }
     const frames = Math.floor(audio.duration * SAMPLE_RATE);
     const resampler = new OfflineAudioContext(1, Math.max(1, frames), SAMPLE_RATE);
     const source = resampler.createBufferSource();
@@ -39,48 +43,59 @@ async function toWav(blob) {
   return wav;
 }
 
-export async function startListening({ vosk, onTranscript, onEnd, onError }) {
+async function localSpeechRecognition({ onTranscript, onEnd, onError }) {
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition?.available || !('processLocally' in Recognition.prototype)) return null;
   const language = navigator.language || 'en-US';
-  if (Recognition?.available && 'processLocally' in Recognition.prototype) {
-    const available = await Recognition.available({ langs: [language], processLocally: true }).catch(() => 'unavailable');
-    if (available === 'available') {
-      const recognition = new Recognition();
-      recognition.processLocally = true;
-      recognition.lang = language;
-      recognition.onresult = (event) => onTranscript(event.results[0][0].transcript);
-      recognition.onerror = (event) => onError(new Error(`On-device speech recognition: ${event.error}`));
-      recognition.onend = onEnd;
-      recognition.start();
-      return () => recognition.stop();
-    }
-  }
-  if (!vosk) throw new Error('Install an on-device recognition language pack or enable the local Vosk voice model.');
-  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) throw new Error('Microphone recording is unavailable in this browser.');
+  const available = await Recognition.available({ langs: [language], processLocally: true }).catch(() => 'unavailable');
+  if (available !== 'available') return null;
+
+  const recognition = new Recognition();
+  recognition.processLocally = true;
+  recognition.lang = language;
+  recognition.onresult = (event) => onTranscript(event.results[0][0].transcript);
+  recognition.onerror = (event) => onError(new Error('On-device speech recognition: ' + event.error));
+  recognition.onend = onEnd;
+  recognition.start();
+  return () => recognition.stop();
+}
+
+async function recordMicrophone({ onTranscript, onEnd, onError }) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
+  const release = () => stream.getTracks().forEach((track) => track.stop());
   let recorder;
   try {
     recorder = new MediaRecorder(stream);
-    recorder.start();
   } catch (error) {
-    stream.getTracks().forEach((track) => track.stop());
+    release();
     throw error;
   }
+
+  let failed = false;
+  let timer;
   const chunks = [];
-  recorder.ondataavailable = (event) => chunks.push(event.data);
   const stop = () => {
     if (recorder.state !== 'inactive') recorder.stop();
   };
-  const timer = setTimeout(stop, 85000);
+  recorder.ondataavailable = (event) => {
+    if (event.data.size) chunks.push(event.data);
+  };
   recorder.onstop = async () => {
     clearTimeout(timer);
-    stream.getTracks().forEach((track) => track.stop());
+    release();
+    if (failed) return;
     try {
+      if (!chunks.length) throw new Error('No microphone audio was recorded.');
       const wav = await toWav(new Blob(chunks, { type: recorder.mimeType }));
-      const response = await fetch('/api/voice/transcribe', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
+      const response = await fetch('/api/transcribe_mic', {
+        method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav, signal: AbortSignal.timeout(120000)
+      });
       const payload = await response.json();
       requireSession(response, payload);
-      if (!response.ok) throw new Error(payload.detail || 'Transcription failed.');
+      if (!response.ok) {
+        if (response.status === 503) preferBrowserOnce = true;
+        throw new Error(payload.detail || 'Transcription failed.');
+      }
       if (!payload.text) throw new Error('No speech was recognized.');
       onTranscript(payload.text);
     } catch (error) {
@@ -90,12 +105,42 @@ export async function startListening({ vosk, onTranscript, onEnd, onError }) {
     }
   };
   recorder.onerror = () => {
+    if (failed) return;
+    failed = true;
     clearTimeout(timer);
-    stream.getTracks().forEach((track) => track.stop());
+    release();
     onError(new Error('Microphone recording failed.'));
     onEnd();
   };
+  try {
+    recorder.start();
+    timer = setTimeout(stop, 85000);
+  } catch (error) {
+    release();
+    throw error;
+  }
   return stop;
+}
+
+export async function startListening({ whisper = false, vosk, onTranscript, onEnd, onError }) {
+  const callbacks = { onTranscript, onEnd, onError };
+  const canRecord = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
+  const useBrowserFirst = preferBrowserOnce;
+  preferBrowserOnce = false;
+  if (whisper && canRecord && !useBrowserFirst) {
+    try {
+      return await recordMicrophone(callbacks);
+    } catch (error) {
+      const fallback = await localSpeechRecognition(callbacks);
+      if (fallback) return fallback;
+      throw error;
+    }
+  }
+
+  const local = await localSpeechRecognition(callbacks);
+  if (local) return local;
+  if ((whisper || vosk) && canRecord) return recordMicrophone(callbacks);
+  throw new Error('Offline dictation is unavailable. Check microphone permissions or install a local speech model.');
 }
 
 let playing;

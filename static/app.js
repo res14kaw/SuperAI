@@ -2,13 +2,16 @@ import { analyzeArtifacts } from './artifacts.js';
 import { createConnectionsHub } from './connections.js';
 import { createCustomAgentBuilder } from './custom-agents.js';
 import { createRemotePhoneSettings } from './remote-phone.js';
+import { openCommandPalette } from './command-palette.js';
 import { requireSession } from './session.js';
+import { createStreamingReply } from './streaming-reply.js';
 import { readAloud, startListening, stopSpeaking } from './voice.js';
 import { createWorkbench } from './workbench.js';
 import { createUpgradeScout } from './upgrade-scout.js';
 import { createStudio } from './studio.js';
 
 const byId = (id) => document.getElementById(id);
+const desktopAccess = location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname);
 const state = {
   status: {}, settings: { mode: 'safe', routing_mode: 'auto', num_ctx: 8192, temperature: .6 },
   threads: [], projects: [], thread: null, documents: [], messages: [], artifacts: [], web: false, research: false, agent: false, urls: [],
@@ -22,6 +25,7 @@ const routeModes = {
 let stopping = null;
 let unlockingThread = null;
 const expandedProjects = new Map();
+const messageViews = new WeakMap();
 let latestSearch = 0;
 let latestThread = 0;
 let fieldSequence = 0;
@@ -217,7 +221,7 @@ function updateModels() {
   const models = state.status.models || [];
   const selected = state.settings.model || state.status.default_model;
   for (const model of models) select.append(new Option(model.name, model.name));
-  if (!models.length) select.append(new Option('No local model', ''));
+  if (!models.length) select.append(new Option(state.status.models ? 'No local model' : 'Loading models…', ''));
   if (models.some((model) => model.name === selected)) select.value = selected;
   select.disabled = !models.length;
 }
@@ -239,6 +243,7 @@ function refreshStatus() {
 }
 
 function renderStatus() {
+  byId('snap-screen').hidden = !desktopAccess || state.status.snap_screen === false;
   const online = (typeof state.status.ollama === 'object' ? state.status.ollama?.available : state.status.ollama) === true;
   byId('connection-dot').className = online ? 'online' : 'offline';
   byId('connection-label').textContent = online ? 'Ollama connected' : 'Ollama offline';
@@ -644,6 +649,75 @@ function addMessageArtifacts(target, artifacts) {
   target.hidden = !artifacts.length;
 }
 
+async function branchMessage(message, action, content) {
+  if (state.generation || stopping || state.uploads) throw new Error('Finish the current response or upload before branching.');
+  const original = state.thread;
+  const position = state.messages.indexOf(message);
+  if (!original || position < 0) return;
+  const saved = message.id ? message : (await api(`/threads/${original.id}`)).messages?.[position];
+  if (state.thread !== original || state.generation) return;
+  if (!saved?.id || saved.role !== message.role) throw new Error('Reopen this chat to sync the message before branching.');
+  const result = await api(`/threads/${original.id}/messages/${saved.id}/branch`, {
+    method: 'POST', body: { action, ...(action === 'edit' ? { content } : {}) }
+  });
+  await loadThreads();
+  if (state.thread?.id !== original.id || state.generation) {
+    notice('Your branch is available in the chat sidebar.');
+    return;
+  }
+  await openThread(result.thread.id);
+  if (state.thread?.id !== result.thread.id || state.generation) return;
+  const last = state.messages.at(-1);
+  if (result.resume_id && last?.id === result.resume_id) return continueReply(last, messageViews.get(last));
+  if (result.prompt) return generateReply({ content: result.prompt, input: byId('message'), plainReply: true });
+}
+
+function renderMessageActions(view, message) {
+  if (message.role === 'system') return;
+  const { actions, markdown } = view;
+  const edit = button('Edit');
+  const branch = button('Branch');
+  const regenerate = button('Regenerate');
+  const run = async (action, content) => {
+    actions.querySelectorAll('button').forEach((control) => { control.disabled = true; });
+    try {
+      await branchMessage(message, action, content);
+    } catch (error) {
+      report(error);
+    } finally {
+      actions.querySelectorAll('button').forEach((control) => { control.disabled = false; });
+    }
+  };
+  edit.addEventListener('click', () => {
+    if (state.generation || stopping || state.uploads) return;
+    const input = element('textarea', { rows: 4, maxLength: 30000, value: message.content, required: true });
+    input.setAttribute('aria-label', 'Edit message text');
+    const save = button(message.role === 'user' ? 'Save & regenerate' : 'Save branch');
+    save.type = 'submit';
+    const cancel = button('Cancel');
+    const controls = [edit, branch, ...(message.role === 'assistant' ? [regenerate] : [])];
+    const form = element('form', { className: 'inline-message-edit' }, input, element('div', {}, save, cancel));
+    const restore = () => {
+      markdown.hidden = false;
+      actions.replaceChildren(...controls);
+      edit.focus();
+    };
+    cancel.addEventListener('click', restore);
+    form.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); restore(); } });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (input.value.trim()) run('edit', input.value.trim());
+    });
+    markdown.hidden = true;
+    actions.replaceChildren(form);
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
+  branch.addEventListener('click', () => run('branch'));
+  regenerate.addEventListener('click', () => run('regenerate'));
+  actions.replaceChildren(edit, branch, ...(message.role === 'assistant' ? [regenerate] : []));
+}
+
 function appendMessage(message, key = crypto.randomUUID(), pending = false) {
   const assistant = message.role !== 'user';
   const row = element('article', { className: `message ${assistant ? 'assistant' : 'user'}` });
@@ -658,6 +732,7 @@ function appendMessage(message, key = crypto.randomUUID(), pending = false) {
   const artifacts = element('div', { className: 'message-artifacts', hidden: true });
   const recovery = element('div', { className: 'message-artifacts', hidden: true });
   const activity = element('div');
+  const actions = element('div', { className: 'message-actions' });
   if (assistant) {
     row.append(element('img', { src: '/static/logo.svg', alt: '' }));
     const raw = message.content || (message.interrupted ? 'The reply stopped before it produced text.' : '');
@@ -669,11 +744,14 @@ function appendMessage(message, key = crypto.randomUUID(), pending = false) {
     if (result.artifacts.length) addMessageArtifacts(artifacts, result.artifacts);
   } else {
     markdown.textContent = message.content;
+    appendCaptureSources(captures, message.sources);
   }
-  content.append(activity, routing, research, sources, captures, markdown, artifacts, recovery);
+  content.append(activity, routing, research, sources, captures, markdown, artifacts, recovery, actions);
   row.append(content);
   byId('messages').append(row);
-  const view = { key, row, markdown, sources, captures, artifacts, activity, routing, research, recovery };
+  const view = { key, row, markdown, sources, captures, artifacts, activity, routing, research, recovery, actions };
+  messageViews.set(message, view);
+  if (!pending) renderMessageActions(view, message);
   if (assistant && message.interrupted) renderInterruption(view, message);
   return view;
 }
@@ -794,6 +872,7 @@ function updateGenerating(active) {
   send.setAttribute('aria-label', label);
   send.title = label;
   send.disabled = !active && (state.uploads > 0 || unlockingThread === state.thread?.id);
+  byId('snap-screen').disabled = active || state.uploads > 0 || unlockingThread === state.thread?.id;
   byId('composer-status').textContent = active ? 'Generating…' : state.uploads ? 'Indexing documents…' : 'Enter to send · Shift + Enter for a new line';
   renderCloudHistory();
 }
@@ -865,7 +944,7 @@ async function readInterruptedReply(threadId, previousCount, resumeId, previousC
   return { payload, reply: resumeId && last?.id === resumeId ? last : null };
 }
 
-async function generateReply({ content = '', input, interrupted, view, resumeId }) {
+async function generateReply({ content = '', input, interrupted, view, resumeId, snapScreen = false, plainReply = false, systemAgent }) {
   const controller = new AbortController();
   state.generation = controller;
   updateGenerating(true);
@@ -873,6 +952,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
   let thread;
   let assistant = view;
   let userView;
+  let submittedMessage;
   let previousCount = state.messages.length;
   const previousContent = interrupted?.content || '';
   let total = previousContent;
@@ -884,36 +964,48 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
   let route;
   let fallback = '';
   let quarantine = '';
-  let frame = 0;
+  let liveReply;
   try {
     thread = await ensureThread();
     if (controller.signal.aborted) return;
     previousCount = state.messages.length;
     if (!interrupted) {
-      const message = { role: 'user', content };
-      state.messages.push(message);
-      userView = appendMessage(message);
+      submittedMessage = { role: 'user', content };
+      state.messages.push(submittedMessage);
+      userView = appendMessage(submittedMessage);
       input.value = '';
       assistant = appendMessage({ role: 'assistant', content: '' }, undefined, true);
       showConversation();
     } else {
       assistant.recovery.hidden = true;
     }
+    function openLiveReply() {
+      return createStreamingReply(assistant.markdown, assistant.key, {
+        initial: previousContent,
+        render: (target, text) => renderMarkdown(target, text, true, shownSources),
+        updateArtifacts: workbench.updateStreamingArtifacts,
+        follow: scrollToLatest
+      });
+    }
+    liveReply = openLiveReply();
     scrollToLatest(true);
     const body = { message: content, agent: state.agent, routing_mode: state.settings.routing_mode };
+    if (snapScreen) body.snap_screen = true;
+    if (plainReply) body.plain_reply = true;
+    if (systemAgent) Object.assign(body, { agent: true, system_agent: systemAgent });
     const model = byId('chat-model').value;
     if (model) body.model = model;
-    if (!interrupted && state.web) {
+    if (!interrupted && !snapScreen && state.web) {
       body.web_query = Array.from(content).slice(0, 400).join('');
       state.web = false;
       byId('web-toggle').setAttribute('aria-pressed', 'false');
     }
-    if (!interrupted && state.research) {
+    if (!interrupted && !snapScreen && state.research) {
       body.deep_research = true;
       state.research = false;
       byId('research-toggle').setAttribute('aria-pressed', 'false');
     }
-    if (!interrupted && state.urls.length) {
+    if (!interrupted && !snapScreen && state.urls.length) {
       body.urls = [...state.urls];
       state.urls = [];
       renderAttachments();
@@ -922,13 +1014,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
     await stream(path, interrupted ? undefined : body, (type, data) => {
       if (type === 'token') {
         total += data.content || '';
-        if (!frame) frame = requestAnimationFrame(() => {
-          frame = 0;
-          const draft = analyzeArtifacts(total, assistant.key, true);
-          renderMarkdown(assistant.markdown, draft.text || (draft.artifacts.length ? ' ' : ''), true, shownSources);
-          workbench.updateStreamingArtifacts(draft.artifacts);
-          scrollToLatest();
-        });
+        liveReply.append(data.content);
       } else if (type === 'studio') {
         const openStudio = button('Open Studio');
         openStudio.addEventListener('click', () => studio.open(data.kind, { brief: content }));
@@ -938,7 +1024,10 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
         renderSources(assistant.sources, shownSources);
         appendCaptureSources(assistant.captures, shownSources);
       } else if (type === 'capture') {
-        appendCapture(assistant.captures, data);
+        if (data.attachment === 'user' && userView && submittedMessage) {
+          appendCapture(userView.captures, data);
+          submittedMessage.sources = [{ capture_path: data.path, title: data.label }];
+        } else appendCapture(assistant.captures, data);
         scrollToLatest();
       } else if (type === 'route') {
         route = data;
@@ -950,8 +1039,8 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
         quarantine = data.message || data.summary || 'Untrusted reference material is available for synthesis only.';
         renderRoute(assistant.routing, route, fallback, quarantine);
       } else if (type === 'reset') {
-        if (frame) cancelAnimationFrame(frame);
-        frame = 0;
+        liveReply.dispose();
+        liveReply = openLiveReply();
         total = previousContent;
         workbench.clearStreamingArtifacts();
         fallback = data.message || data.reason || 'Trying the next available model.';
@@ -991,7 +1080,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
     if (controller.signal.aborted || error.name === 'AbortError') cancelled = true;
     else report(error);
   } finally {
-    if (frame) cancelAnimationFrame(frame);
+    liveReply?.dispose();
     workbench.clearStreamingArtifacts();
     byId('approvals').replaceChildren();
     byId('approvals').hidden = true;
@@ -1020,6 +1109,8 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
           route, interrupted: persisted?.interrupted ?? !complete };
         if (interrupted) state.messages[state.messages.length - 1] = message;
         else state.messages.push(message);
+        messageViews.set(message, assistant);
+        renderMessageActions(assistant, message);
         const raw = localContent || 'The reply stopped before it produced text.';
         const result = message.interrupted ? { text: raw, artifacts: [] } : analyzeArtifacts(raw, assistant.key);
         renderMarkdown(assistant.markdown, result.text, false, message.sources);
@@ -1127,6 +1218,23 @@ const personas = {
 };
 
 function backupControls() {
+  const snapshotButton = button('Backup Now');
+  snapshotButton.hidden = !desktopAccess;
+  const backupStatus = element('p', { className: 'dialog-note', role: 'status', hidden: true });
+  snapshotButton.addEventListener('click', async () => {
+    snapshotButton.disabled = true;
+    backupStatus.hidden = false;
+    backupStatus.textContent = 'Creating a local vault snapshot…';
+    try {
+      const receipt = await api('/backup/now', { method: 'POST' });
+      backupStatus.textContent = 'Saved ' + receipt.filename + ' in ' + receipt.directory + '.'
+        + (receipt.prune_warning ? ' ' + receipt.prune_warning : '');
+    } catch (error) {
+      backupStatus.textContent = error.message;
+    } finally {
+      snapshotButton.disabled = false;
+    }
+  });
   const exportButton = button('Export Backup (.zip)');
   exportButton.addEventListener('click', async () => {
     exportButton.disabled = true;
@@ -1172,7 +1280,7 @@ function backupControls() {
       element('div', { className: 'form-actions' }, cancel, confirmRestore), error]);
   });
   return element('section', {}, element('p', { className: 'dialog-note', textContent: 'Keep backups private. The ZIP contains your chat database and any exported encrypted connection records.' }),
-    element('div', { className: 'form-actions' }, exportButton, restoreButton, upload));
+    element('div', { className: 'form-actions' }, snapshotButton, exportButton, restoreButton, upload), backupStatus);
 }
 
 function settingsDialog() {
@@ -1511,13 +1619,60 @@ const upgradeScout = createUpgradeScout({ api, byId, button, element, openDialog
 });
 const workbench = createWorkbench({
   api, fetchApi, button, byId, element, field, formWithAction, getArtifacts: () => state.artifacts,
-  getMode: () => state.settings.mode, icon, notice, openDialog, report, formatSize, stop: stopWork
+  getMode: () => state.settings.mode, getThread: () => state.thread, getProjects: () => state.projects,
+  resumeThread: async (id) => { await openThread(id); await loadThreads(); },
+  icon, notice, openDialog, report, formatSize, stop: stopWork
 });
 
 const studio = createStudio({
   api, byId, button, element, field, formWithAction, openDialog, renderMarkdown, report,
   openMedia: (job) => workbench.openMedia(job, () => studio.showResult(job))
 });
+
+function showCommandPalette() {
+  const draft = (value, enableAgent = false) => {
+    if (state.generation || stopping) return notice('Wait for the current response to finish.');
+    if (enableAgent && !state.agent) byId('agent-toggle').click();
+    const input = byId('message');
+    if (!input.value.trim()) input.value = value;
+    input.focus();
+  };
+  const switchPhoneAccess = async () => {
+    const phone = await api('/remote-phone');
+    if (!phone.enabled && !(phone.configured && phone.ready)) return settingsDialog();
+    const result = await api('/remote-phone', { method: 'PATCH', body: { enabled: !phone.enabled } });
+    notice(result.enabled ? 'Tailscale phone access enabled.' : 'Tailscale phone access disabled.');
+    if (result.enabled) settingsDialog();
+  };
+  const searchChats = () => {
+    if (narrowScreen.matches) byId('app').classList.add('sidebar-open');
+    else byId('app').classList.remove('sidebar-collapsed');
+    syncSidebar();
+    byId('history-query').focus();
+  };
+  const commands = [
+    ['Search chats', 'Find messages and conversations', searchChats],
+    ['Wi-Fi Doctor', 'Read-only network diagnostics', () => {
+      if (state.generation || stopping || state.uploads) return notice('Wait for the current response or upload to finish.');
+      const input = byId('message');
+      if (input.value.trim()) return notice('Send or clear your draft before running diagnostics.');
+      return generateReply({ content: 'Run read-only Wi-Fi and network diagnostics.', input, systemAgent: 'network' });
+    }],
+    ['Chrome Automator', 'Draft a browser task', () => draft('Open and inspect this page: ', true)],
+    ['TikTok Video Director', 'Create a vertical video', () => studio.open('tiktok')],
+    ['YouTube Nature Studio', 'Create an ambient nature video', () => studio.open('nature')],
+    ['3D House Studio', 'Open the Workbench model viewer', () => workbench.open3D()],
+    ['Landscaping Photo Vision', 'Redesign a photo of your landscape', () => studio.open('redesign', { brief: 'Suggest a landscape redesign for this site.' })],
+    ['Live Stocks', 'Look up stocks and market movers', () => studio.open('data', { dataKind: 'stocks' })],
+    ['Philippines Weather', 'Look up weather in the Philippines', () => studio.open('data', { dataKind: 'weather', query: 'Manila, Philippines' })],
+    ['World Clock', 'Check the time in different cities', () => studio.open('data', { dataKind: 'clock' })],
+    ['OSINT Audit', 'Draft a DNS, domain, or defensive code audit', () => draft('Run a defensive audit of ')],
+    ['AI Upgrade Scout', 'Review available models and tools', () => upgradeScout.open()],
+    ...(desktopAccess ? [['Toggle Tailscale phone access', 'Manage private remote access', switchPhoneAccess]] : []),
+    ...(state.status.models || []).map(({ name }) => [name, 'Switch local model', () => saveSettings({ model: name })])
+  ];
+  openCommandPalette({ commands, openDialog, byId, element, button, report });
+}
 
 function attachFiles(files) {
   const photos = files.filter((file) => /^image\/(?:jpeg|png|webp)$/.test(file.type) || /\.(?:jpe?g|png|webp)$/i.test(file.name));
@@ -1531,6 +1686,7 @@ function initEvents() {
   byId('new-project').addEventListener('click', () => projectDialog());
   byId('extension-badge').addEventListener('click', connectionsHub.open);
   let searchTimer;
+  byId('command-palette').addEventListener('click', showCommandPalette);
   byId('history-query').addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => loadThreads().catch(report), 160);
@@ -1564,10 +1720,7 @@ function initEvents() {
       newChat();
     } else if (shortcut === 'k' && !byId('dialog').open) {
       event.preventDefault();
-      if (narrowScreen.matches) byId('app').classList.add('sidebar-open');
-      else byId('app').classList.remove('sidebar-collapsed');
-      syncSidebar();
-      byId('history-query').focus();
+      showCommandPalette();
     }
   });
   for (const trigger of document.querySelectorAll('[data-dialog]')) {
@@ -1634,6 +1787,14 @@ function initEvents() {
     state.agent = !state.agent;
     for (const control of agentControls) control.setAttribute('aria-pressed', String(state.agent));
   });
+  const snapScreen = byId('snap-screen');
+  snapScreen.hidden = !desktopAccess;
+  snapScreen.addEventListener('click', () => {
+    if (state.generation || stopping || state.uploads || unlockingThread === state.thread?.id) return;
+    const input = byId('message');
+    const content = input.value.trim() || 'Look at my screen and help me fix this.';
+    generateReply({ content, input, snapScreen: true }).catch(report);
+  });
   byId('upload').addEventListener('click', () => byId('document-input').click());
   byId('document-input').addEventListener('change', (event) => {
     attachFiles([...event.target.files]);
@@ -1687,7 +1848,7 @@ function initEvents() {
       microphone.title = 'Record an offline voice message';
     };
     try {
-      state.stopListening = await startListening({ vosk: state.status.voice?.stt, onEnd, onError: report, onTranscript: (text) => {
+      state.stopListening = await startListening({ whisper: state.status.voice?.whisper, vosk: state.status.voice?.stt, onEnd, onError: report, onTranscript: (text) => {
         const input = byId('message');
         input.value = [input.value.trim(), text.trim()].filter(Boolean).join(' ');
         input.focus();
@@ -1704,7 +1865,9 @@ function initEvents() {
 
 async function init() {
   initEvents();
-  const [settings, , threads, projects] = await Promise.allSettled([api('/settings'), refreshStatus(), loadThreads(), loadProjects(), connectionsHub.refresh()]);
+  refreshStatus().catch(() => {});
+  connectionsHub.refresh().catch(() => {});
+  const [settings, threads, projects] = await Promise.allSettled([api('/settings'), loadThreads(), loadProjects()]);
   if (settings.status === 'fulfilled') {
     state.settings = { ...state.settings, ...(settings.value.settings || settings.value) };
     updateMode();

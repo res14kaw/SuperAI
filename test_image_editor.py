@@ -20,6 +20,7 @@ from image_editor import (
     normalize_for_vision,
     open_photo,
 )
+from studio_cloud import StudioCloudError, vision_text
 
 
 class ImageEditorTests(unittest.TestCase):
@@ -90,6 +91,31 @@ class ImageEditorTests(unittest.TestCase):
         with Image.open(BytesIO(normalize_for_vision(source.getvalue()))) as normalized:
             self.assertEqual(normalized.size, (512, 1024))
             self.assertFalse(normalized.getexif())
+
+    def test_hugging_face_vision_uses_approved_credits_and_normalized_photo(self):
+        calls = []
+
+        def respond(request):
+            calls.append(request)
+            self.assertEqual(str(request.url), "https://router.huggingface.co/v1/chat/completions")
+            self.assertEqual(request.headers["authorization"], "Bearer hf_test_only")
+            payload = json.loads(request.content)
+            self.assertEqual(payload["model"], "Qwen/Qwen3-VL-8B-Instruct")
+            image_url = payload["messages"][0]["content"][1]["image_url"]["url"]
+            with Image.open(BytesIO(base64.b64decode(image_url.split(",", 1)[1]))) as resized:
+                self.assertNotIn("comment", resized.info)
+                self.assertFalse(resized.getexif())
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Review the garden layout."}}]})
+
+        provider = {"provider": "huggingface", "api_key": "hf_test_only", "model": "chat-only-model"}
+        client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+        with patch("studio_cloud.httpx.Client", client):
+            with self.assertRaises(StudioCloudError):
+                vision_text([self.source], "Analyze this photo.", [provider])
+            self.assertEqual(calls, [])
+            approved = provider | {"free_plan_confirmed": True}
+            self.assertEqual(vision_text([self.source], "Analyze this photo.", [approved]), "Review the garden layout.")
+        self.assertEqual(len(calls), 1)
 
     def test_validation_never_overwrites_source_or_existing_output(self):
         bad = self.root / "bad.jpg"

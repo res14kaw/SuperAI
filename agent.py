@@ -8,7 +8,6 @@ from contextlib import aclosing
 from typing import Any, Literal
 from uuid import uuid4
 
-from json_repair import loads as repair_json
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from intent_router import REPO_ACTIONS
@@ -59,6 +58,8 @@ def parse_model_output(proposal, schema):
     try:
         return schema.model_validate_json(candidate)
     except ValidationError:
+        from json_repair import loads as repair_json
+
         return schema.model_validate(repair_json(candidate))
 
 

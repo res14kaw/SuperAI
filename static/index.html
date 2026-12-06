@@ -8,6 +8,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self' blob:">
   <title>SuperAI</title>
   <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/vendor/tailwind.min.css">
   <link rel="stylesheet" href="/static/styles.css">
   <script defer src="/static/vendor/marked.js"></script>
   <script defer src="/static/vendor/purify.min.js"></script>
@@ -35,6 +36,7 @@
     <symbol id="icon-arrow-right" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
     <symbol id="icon-arrow-up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
     <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="icon-camera" viewBox="0 0 24 24"><path d="M4 6h4l2-2h4l2 2h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="4"/></symbol>
     <symbol id="icon-paperclip" viewBox="0 0 24 24"><path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l9-9a5 5 0 0 1 7 7l-9 9"/></symbol>
     <symbol id="icon-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
     <symbol id="icon-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 7-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 2 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(1 0)"/></symbol>
@@ -81,7 +83,7 @@
       <div class="search">
         <svg class="icon" aria-hidden="true"><use href="#icon-search"></use></svg>
         <input type="search" id="history-query" aria-label="Search chats" placeholder="Search chats">
-        <kbd>Ctrl K</kbd>
+        <button type="button" id="command-palette" aria-label="Command palette" title="Command palette (Ctrl+K)"><kbd>Ctrl K</kbd></button>
       </div>
       <div class="history">
         <div class="history-scroll">
@@ -163,13 +165,14 @@
                   <div class="composer-actions">
                     <input id="document-input" type="file" multiple hidden>
                     <button type="button" class="icon-button" id="upload" aria-label="Attach files" title="Attach files or drop them into the chat"><svg class="icon"><use href="#icon-paperclip"></use></svg></button>
+                    <button type="button" class="icon-button" id="snap-screen" aria-label="Snap Screen" title="Capture the active display and send to local Vision"><svg class="icon" aria-hidden="true"><use href="#icon-camera"></use></svg></button>
                     <button type="button" class="toggle-button" id="web-toggle" aria-label="Web" aria-pressed="false" title="Use the next message as a public web search query"><svg class="icon"><use href="#icon-globe"></use></svg><span>Web</span></button>
                     <button type="button" class="toggle-button research-toggle" id="research-toggle" aria-label="Deep Research" aria-pressed="false" title="Search the public web and synthesize a cited report"><svg class="icon" aria-hidden="true"><use href="#icon-research"></use></svg><span>Deep Research</span></button>
                     <button type="button" class="icon-button" id="urls-toggle" aria-label="Read web URLs" title="Read web URLs"><svg class="icon"><use href="#icon-link"></use></svg></button>
                     <button type="button" class="toggle-button" id="agent-toggle" aria-label="Agent" aria-pressed="false" title="Let SuperAI work with files and scripts in the workspace"><svg class="icon"><use href="#icon-terminal"></use></svg><span>Agent</span></button>
                   </div>
                   <div class="composer-actions composer-end">
-                    <label class="model-select" title="Choose the local model for offline inference and fallback"><span class="sr-only">Chat model</span><select id="chat-model" aria-label="Chat model"><option>Loading models…</option></select><svg class="icon"><use href="#icon-chevron"></use></svg></label>
+                    <label class="model-select" title="Choose the local model for offline inference and fallback"><span class="sr-only">Chat model</span><select id="chat-model" aria-label="Chat model" disabled><option value="">Loading models…</option></select><svg class="icon"><use href="#icon-chevron"></use></svg></label>
                     <button type="button" class="icon-button" id="mic-toggle" aria-label="Record an offline voice message" aria-pressed="false" title="Record an offline voice message"><svg class="icon"><use href="#icon-mic"></use></svg></button>
                     <button type="submit" class="send-button" id="send-button" aria-label="Send message" title="Send message"><svg class="icon"><use id="send-icon" href="#icon-arrow-up"></use></svg></button>
                   </div>
@@ -182,13 +185,14 @@
         </main>
 
         <aside id="workspace" class="workspace" aria-label="Workbench" hidden>
-          <div class="workspace-heading"><div><h2>Workbench</h2><span id="artifact-count"></span></div><div class="workspace-header-actions"><button class="button" id="workspace-aider" aria-pressed="false" aria-controls="workbench-aider" title="Review local AI edits to workspace files">Aider</button><button class="button" id="workspace-export">Export ZIP</button><button class="icon-button" id="workspace-expand" aria-label="Expand workbench" aria-pressed="false" title="Expand workbench"><svg class="icon"><use href="#icon-expand"></use></svg></button><button class="icon-button" id="workspace-close" aria-label="Close workbench" title="Close workbench"><svg class="icon"><use href="#icon-close"></use></svg></button></div></div>
+          <div class="workspace-heading"><div><h2>Workbench</h2><span id="artifact-count"></span></div><div class="workspace-header-actions"><button class="button" id="workspace-checkpoint-save">Save Checkpoint</button><button class="button" id="workspace-checkpoint-resume">Resume Project</button><button class="button" id="workspace-aider" aria-pressed="false" aria-controls="workbench-aider" title="Review local AI edits to workspace files">Aider</button><button class="button" id="workspace-export">Export ZIP</button><button class="icon-button" id="workspace-expand" aria-label="Expand workbench" aria-pressed="false" title="Expand workbench"><svg class="icon"><use href="#icon-expand"></use></svg></button><button class="icon-button" id="workspace-close" aria-label="Close workbench" title="Close workbench"><svg class="icon"><use href="#icon-close"></use></svg></button></div></div>
           <nav class="workbench-tabs" aria-label="Workbench views">
             <button id="artifact-source-tab" data-workbench-tab="source" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-code"></use></svg><span>Code Editor</span></button>
             <button id="artifact-diff-tab" data-workbench-tab="diff" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-diff"></use></svg><span>Diff View</span></button>
             <button id="artifact-preview-tab" data-workbench-tab="preview" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#icon-panel"></use></svg><span>Live App Preview</span></button>
             <button id="artifact-terminal-tab" data-workbench-tab="terminal" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-terminal"></use></svg><span>Terminal Output</span></button>
             <button id="artifact-media-tab" data-workbench-tab="media" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-play"></use></svg><span>Media</span></button>
+            <button id="artifact-3d-tab" data-workbench-tab="3d" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-panel"></use></svg><span>3D Viewer</span></button>
             <button id="artifact-files-tab" data-workbench-tab="files" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg><span>Workspace Files</span></button>
           </nav>
           <div class="artifact-toolbar" id="artifact-toolbar" hidden>
@@ -210,11 +214,12 @@
             </div>
             <pre class="diff-code" id="workspace-diff-code" aria-label="Line changes" hidden></pre>
           </section>
-          <section class="workbench-terminal" id="workbench-terminal" aria-label="Terminal output" hidden><pre class="run-output" id="run-output" role="status"></pre></section>
+          <section class="workbench-terminal" id="workbench-terminal" aria-label="Terminal output" hidden><pre class="run-output" id="run-output" role="status"></pre><div class="terminal-actions" id="terminal-actions" hidden></div></section>
           <section class="workbench-files" id="workbench-files" aria-label="Workspace files" hidden>
             <div class="files-header"><span id="workspace-file-count" role="status"></span><button class="icon-button" id="workspace-refresh" aria-label="Refresh workspace files" title="Refresh workspace files"><svg class="icon"><use href="#icon-refresh"></use></svg></button></div>
             <ul id="workspace-files-list" class="dialog-list"></ul>
           </section>
+          <section class="workbench-3d" id="workbench-3d" aria-label="3D house model" hidden></section>
           <section class="workbench-media" id="workbench-media" aria-label="Studio media" hidden><p>Open Studio to create or view media.</p></section>
           <section class="workbench-aider" id="workbench-aider" aria-label="Local Aider" hidden></section>
         </aside>

@@ -19,15 +19,11 @@ const defaultPresets = {
   yahoo: { imap_host: 'imap.mail.yahoo.com', imap_port: 993, smtp_host: 'smtp.mail.yahoo.com', smtp_port: 465, smtp_security: 'tls' }
 };
 const cloudProviders = {
-  groq: 'Groq Cloud', gemini: 'Google AI Studio / Gemini', openrouter: 'OpenRouter',
-  cloudflare: 'Cloudflare Workers AI', huggingface: 'Hugging Face Free Credits', custom: 'Custom OpenAI-Compatible Endpoint'
+  gemini: 'Google AI Studio / Gemini', openrouter: 'OpenRouter Free Pool', cerebras: 'Cerebras (trial)', groq: 'Groq Cloud',
+  mistral: 'Mistral AI (paid API)', huggingface: 'Hugging Face Free Credits',
+  cloudflare: 'Cloudflare Workers AI', custom: 'Custom OpenAI-Compatible Endpoint'
 };
-const discoverableProviders = new Set(['groq', 'gemini', 'openrouter']);
-const providerKeyPages = {
-  gemini: 'https://aistudio.google.com/app/apikey',
-  openrouter: 'https://openrouter.ai/settings/keys',
-  huggingface: 'https://huggingface.co/settings/tokens',
-};
+const discoverableProviders = new Set(['groq', 'gemini', 'openrouter', 'cerebras']);
 
 function route(id) {
   return `/connections/${encodeURIComponent(id)}`;
@@ -391,6 +387,16 @@ export function createConnectionsHub(deps) {
         const info = catalog.cloud_presets?.[currentProvider] || {};
         const sameProvider = stored.provider === currentProvider;
         if (!sameProvider) freePlan.checked = false;
+        const keyLink = info.key_url ? element('a', {
+          href: info.key_url, target: '_blank', rel: 'noopener noreferrer',
+          className: 'button secondary', textContent: (info.key_label || 'Get Free Key') + ' \u2197'
+        }) : null;
+        const planNote = info.note ? element('p', { className: 'dialog-note', textContent: info.note }) : null;
+        queueMicrotask(() => { form.querySelector('[type="submit"]').disabled = info.free_api_available === false; });
+        if (info.free_api_available === false) {
+          dynamic.replaceChildren(...[planNote, keyLink].filter(Boolean));
+          return;
+        }
         const modelRow = input('model', 'Model ID', { type: 'text', maxLength: 220, required: true,
           readOnly: currentProvider !== 'custom', value: (sameProvider ? stored.model : '') || info.default_model || '' });
         const modelInput = fields.get('model');
@@ -435,12 +441,7 @@ export function createConnectionsHub(deps) {
         };
         renderModelPicker();
         dynamic.replaceChildren(
-          ...(info.note ? [element('p', { className: 'dialog-note', textContent: info.note })] : []),
-          ...(providerKeyPages[currentProvider] ? [element('a', {
-            href: providerKeyPages[currentProvider], target: '_blank', rel: 'noopener noreferrer',
-            className: 'button secondary', textContent: 'Get Free Key ↗',
-            title: `Get a free key for ${cloudProviders[currentProvider] || currentProvider}`,
-          })] : []),
+          ...[planNote, keyLink].filter(Boolean),
           secret('api_key', 'Cloud API key'),
           ...(currentProvider === 'cloudflare' ? [input('account_id', 'Cloudflare account ID', { type: 'text', required: true, value: sameProvider ? stored.account_id : '' })] : []),
           ...(currentProvider === 'custom' ? [input('endpoint', 'OpenAI-compatible base URL', { type: 'password', required: !sameProvider || !editing?.endpoint_hint, autocomplete: 'new-password', placeholder: sameProvider ? editing?.endpoint_hint : 'https://api.example.com/v1' }, sameProvider && editing?.endpoint_hint ? 'Leave blank to keep the saved endpoint.' : undefined)] : []),
@@ -469,6 +470,9 @@ export function createConnectionsHub(deps) {
     }
     formFields.push(dynamic, element('label', { className: 'hub-toggle' }, enabled, kind === 'cloud' ? 'Use this provider for cloud inference' : kind === 'youtube' ? 'Enable Studio uploads' : 'Enable for agents'));
     const form = formWithAction(formFields, editing ? 'Save changes' : 'Test & Connect', async () => {
+      if (kind === 'cloud' && catalog.cloud_presets?.[currentProvider]?.free_api_available === false) {
+        throw new Error('This provider requires a paid API plan.');
+      }
       const config = {};
       for (const [key, node] of fields) {
         const value = node.value.trim();

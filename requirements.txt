@@ -1,6 +1,6 @@
 fastapi==0.165.1
 uvicorn==0.55.0
-httpx==0.29.0
+httpx[http2]==0.29.0
 python-multipart==0.0.34
 pypdf==7.2.0
 python-docx==1.2.0
@@ -21,3 +21,8 @@ qrcode==8.2
 imageio-ffmpeg==0.8.2
 edge-tts==7.4.2
 tzdata==2026.6
+faster-whisper==1.2.1; sys_platform == "win32"
+ctranslate2==4.6.0; sys_platform == "win32"
+setuptools==80.10.2; sys_platform == "win32"
+pywebview==6.2.1; sys_platform == "win32"
+pystray==0.19.5; sys_platform == "win32"

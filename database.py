@@ -342,6 +342,23 @@ class Database:
             row = conn.execute("INSERT INTO threads(title, project_id) VALUES (?, ?) RETURNING *", (title, project_id))
             return _thread_record(row.fetchone())
 
+    def create_checkpoint_thread(self, title, project_id, context):
+        """Commit the privacy flags and resumed project note in one transaction."""
+        title, context = self._redact(title), self._redact(context)
+        with self._transaction() as conn:
+            row = conn.execute(
+                """INSERT INTO threads(title,project_id,quarantined,private_locked)
+                   VALUES (?,?,1,1) RETURNING id""",
+                (title, project_id),
+            ).fetchone()
+            identifier = row["id"]
+            conn.execute(
+                """INSERT INTO messages(thread_id,role,content,model)
+                   VALUES (?,'user',?,'')""",
+                (identifier, context),
+            )
+            return identifier
+
     def list_threads(self, query=""):
         term = query.strip().casefold()
         with self._transaction() as conn:
@@ -415,6 +432,78 @@ class Database:
         with self._transaction() as conn:
             rows = conn.execute("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
             return [_message_record(row) for row in rows]
+
+    def branch_thread(self, thread_id, message_id, action, content=None):
+        """Fork messages and the attachments available when the selected message was saved."""
+        with self._transaction() as conn:
+            original = conn.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
+            anchor = conn.execute("SELECT * FROM messages WHERE id=? AND thread_id=?", (message_id, thread_id)).fetchone()
+            if original is None or anchor is None or anchor["role"] == "system":
+                return None
+
+            prompt_row = None
+            if action == "regenerate":
+                if anchor["role"] != "assistant":
+                    raise ValueError("Select an assistant reply to regenerate.")
+                prompt_row = conn.execute(
+                    "SELECT * FROM messages WHERE thread_id=? AND id<? AND role='user' ORDER BY id DESC LIMIT 1",
+                    (thread_id, message_id),
+                ).fetchone()
+                if prompt_row is None:
+                    raise ValueError("This reply has no user message to regenerate from.")
+            elif action == "edit" and anchor["role"] == "user":
+                prompt_row = anchor
+
+            edited_reply = action == "edit" and prompt_row is None
+            if action == "edit" and not (content and content.strip()):
+                raise ValueError("Enter the edited message.")
+            title = original["title"][:111] + " (branch)"
+            branch = conn.execute(
+                """INSERT INTO threads(title,project_id,quarantined,private_locked)
+                   VALUES (?,?,?,?) RETURNING *""",
+                (title, original["project_id"], original["quarantined"],
+                 bool(original["private_locked"] or edited_reply)),
+            ).fetchone()
+            branch_id = branch["id"]
+            end_id = prompt_row["id"] - 1 if prompt_row is not None else message_id - int(edited_reply)
+            conn.execute(
+                """INSERT INTO messages(thread_id,role,content,model,sources,cloud_safe,interrupted,created_at)
+                   SELECT ?,role,content,model,sources,cloud_safe,interrupted,created_at
+                   FROM messages WHERE thread_id=? AND id<=? ORDER BY id""",
+                (branch_id, thread_id, end_id),
+            )
+            if edited_reply:
+                conn.execute("INSERT INTO messages(thread_id,role,content,model) VALUES (?,'assistant',?,?)",
+                             (branch_id, self._redact(content or ""), anchor["model"]))
+            documents = conn.execute(
+                "SELECT * FROM documents WHERE thread_id=? AND created_at<=? ORDER BY id",
+                (thread_id, anchor["created_at"]),
+            ).fetchall()
+            for document in documents:
+                copy = conn.execute(
+                    "INSERT INTO documents(thread_id,name,chunk_count,created_at) VALUES (?,?,?,?) RETURNING id",
+                    (branch_id, document["name"], document["chunk_count"], document["created_at"]),
+                ).fetchone()
+                conn.execute(
+                    """INSERT INTO chunks(document_id,name,chunk_index,content)
+                       SELECT ?,name,chunk_index,content FROM chunks WHERE document_id=? ORDER BY chunk_index""",
+                    (copy["id"], document["id"]),
+                )
+
+            prompt = None
+            resume_id = None
+            if prompt_row is not None:
+                prompt = self._redact(content if content is not None else prompt_row["content"])
+                captures = [source for source in _read_sources(prompt_row["sources"]) if source.get("kind") == "snap_screen"]
+                if captures:
+                    conn.execute("INSERT INTO messages(thread_id,role,content,model,sources) VALUES (?,'user',?,?,?)",
+                                 (branch_id, prompt, prompt_row["model"], json.dumps(captures, ensure_ascii=False)))
+                    resume_id = conn.execute(
+                        """INSERT INTO messages(thread_id,role,content,model,interrupted)
+                           VALUES (?,'assistant','',?,1) RETURNING id""", (branch_id, anchor["model"]),
+                    ).fetchone()["id"]
+                    prompt = None
+            return {"thread": _thread_record(branch), "prompt": prompt, "resume_id": resume_id}
 
     def _redact_sources(self, sources):
         return [{key: self._redact(value) if isinstance(value, str) else value for key, value in source.items()}

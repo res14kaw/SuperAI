@@ -22,10 +22,6 @@ from threading import Lock
 from urllib.parse import quote
 
 import httpx
-import recurring_ical_events
-from bs4 import BeautifulSoup
-from defusedxml import ElementTree
-from icalendar import Calendar
 
 from web_tools import _public_url, _resolve_public
 
@@ -40,33 +36,50 @@ EMAIL_PRESETS = {
     "yahoo": {"imap_host": "imap.mail.yahoo.com", "imap_port": 993, "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 465, "smtp_security": "tls"},
 }
 CLOUD_PRESETS = {
-    "groq": {"label": "Groq Cloud", "default_model": "openai/gpt-oss-120b",
-             "models": ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"),
-             "website": "https://console.groq.com/docs/rate-limits", "note": "Use a Groq Free-plan key with no billable usage."},
     "gemini": {"label": "Google AI Studio", "default_model": "gemini-3.5-flash-lite",
                "models": ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"),
-               "website": "https://aistudio.google.com/docs/pricing", "note": "Use an unbilled project. Google may use Free Tier requests to improve its products."},
+               "website": "https://aistudio.google.com/docs/pricing", "key_url": "https://aistudio.google.com/apikey",
+               "note": "Use an unbilled project. Google may use Free Tier requests to improve its products."},
     "openrouter": {"label": "OpenRouter", "default_model": "openrouter/free", "models": ("openrouter/free",),
-                   "website": "https://openrouter.ai/collections/free-models", "note": "Routes only to OpenRouter's free-model pool."},
-    "cloudflare": {"label": "Cloudflare Workers AI", "default_model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-                   "models": ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.2-3b-instruct"),
-                   "website": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
-                   "note": "Use Workers Free. Workers Paid bills usage beyond the daily free allocation."},
+                   "website": "https://openrouter.ai/collections/free-models",
+                   "key_url": "https://openrouter.ai/settings/keys",
+                   "note": "Routes only to OpenRouter's free-model pool."},
+    "cerebras": {"label": "Cerebras Free Trial", "default_model": "gpt-oss-120b",
+                 "models": ("gpt-oss-120b", "qwen-3.8-27b"),
+                 "website": "https://inference-docs.cerebras.ai/support/rate-limits#faq",
+                 "key_url": "https://cloud.cerebras.ai/", "key_label": "Get Free Trial Key",
+                 "note": "Use the 30-day free trial only and do not buy credits. A verified payment method is required."},
+    "groq": {"label": "Groq Cloud", "default_model": "openai/gpt-oss-120b",
+             "models": ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"),
+             "website": "https://console.groq.com/docs/rate-limits", "key_url": "https://console.groq.com/keys",
+             "note": "Use a Groq Free-plan key with no billable usage."},
+    "mistral": {"label": "Mistral AI", "default_model": "", "models": (), "free_api_available": False,
+                 "website": "https://docs.mistral.ai/admin/billing-usage/usage-limits/",
+                 "key_url": "https://docs.mistral.ai/admin/billing-usage", "key_label": "View API Plans",
+                 "note": "Mistral Free mode does not include the inference API. Cloud routing is disabled."},
     "huggingface": {"label": "Hugging Face Free Credits", "default_model": "Qwen/Qwen3-235B-A22B-Instruct-2507",
                     "models": ("Qwen/Qwen3-235B-A22B-Instruct-2507", "openai/gpt-oss-20b"),
                     "website": "https://huggingface.co/docs/inference-providers/en/pricing",
+                    "key_url": "https://huggingface.co/settings/tokens",
                     "note": "Use a free account without paid credits or custom provider billing."},
+    "cloudflare": {"label": "Cloudflare Workers AI", "default_model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                   "models": ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.2-3b-instruct"),
+                   "website": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+                   "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+                   "note": "Use Workers Free. Workers Paid bills usage beyond the daily free allocation."},
     "custom": {"label": "Custom OpenAI-compatible", "default_model": "", "models": (), "website": "",
                "note": "Use a quota-only endpoint. SuperAI cannot verify the provider's billing plan."},
 }
 _CLOUD_BASES = {
     "groq": "https://api.groq.com/openai/v1", "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "cerebras": "https://api.cerebras.ai/v1", "mistral": "https://api.mistral.ai/v1",
     "huggingface": "https://router.huggingface.co/v1",
     "openrouter": "https://openrouter.ai/api/v1", "cloudflare": "https://api.cloudflare.com/client/v4/accounts",
 }
 _DEDICATED_CLOUD_HOSTS = frozenset({"api.groq.com", "generativelanguage.googleapis.com", "openrouter.ai", "api.cloudflare.com",
-                                    "api.openai.com", "api.anthropic.com", "router.huggingface.co"})
-LIVE_CLOUD_PROVIDERS = frozenset({"groq", "gemini", "openrouter"})
+                                    "api.openai.com", "api.anthropic.com", "router.huggingface.co",
+                                    "api.cerebras.ai", "api.mistral.ai"})
+LIVE_CLOUD_PROVIDERS = frozenset({"groq", "gemini", "openrouter", "cerebras"})
 MAIL_FIELDS = {"provider", "address", "password", "imap_host", "imap_port", "smtp_host", "smtp_port", "smtp_security"}
 CLOUD_FIELDS = {"provider", "api_key", "model", "priority", "account_id", "endpoint", "free_plan_confirmed"}
 CONFIG_FIELDS = {
@@ -172,13 +185,15 @@ def validate_cloud_config(config, *, require_eligible=True):
     provider = config.get("provider", "")
     if not isinstance(provider, str) or provider not in CLOUD_PRESETS:
         raise ConnectionError("Choose an available cloud provider.")
+    preset = CLOUD_PRESETS[provider]
+    if preset.get("free_api_available") is False:
+        raise ConnectionError(preset["note"])
     confirmed = config.get("free_plan_confirmed")
     if type(confirmed) is not bool or (require_eligible and not confirmed):
         raise ConnectionError("Confirm that this connection is configured for free-only usage.")
     key = checked_text(config.get("api_key", ""), "cloud API key", 6000)
     if not re.fullmatch(r"[!-~]{8,6000}", key):
         raise ConnectionError("Enter the cloud API key without spaces or line breaks.")
-    preset = CLOUD_PRESETS[provider]
     model = checked_text(config.get("model") or preset["default_model"], "model identifier", 220)
     if not _MODEL_ID.fullmatch(model) or key in model:
         raise ConnectionError("Enter a valid cloud model identifier.")
@@ -243,6 +258,8 @@ def _cached_model(provider, key, model):
 
 def _groq_free_models(page):
     """Read only the active Free Plan table on Groq's first-party limits page."""
+    from bs4 import BeautifulSoup
+
     html = BeautifulSoup(page, "html.parser")
     for header in html.find_all("table"):
         buttons = header.select("thead button")
@@ -402,6 +419,8 @@ def resolve_cloud_model(config, *, replacement_for=None):
     """Resolve a saved preference to a verified model without rewriting the connection."""
     provider = config["provider"]
     selected = config["model"]
+    if CLOUD_PRESETS[provider].get("free_api_available") is False:
+        return None
     if provider not in LIVE_CLOUD_PROVIDERS:
         return selected if replacement_for is None else None
     cached = cloud_model_catalog(config, allow_network=False)
@@ -709,6 +728,8 @@ def _mail_read(config, args):
                 except LookupError:
                     body = decoded.decode("utf-8", errors="replace")
                 if part.get_content_type() == "text/html":
+                    from bs4 import BeautifulSoup
+
                     body = BeautifulSoup(body, "html.parser").get_text(" ", strip=True)
             messages.append({"from": str(message.get("From", ""))[:300], "subject": str(message.get("Subject", ""))[:300],
                              "date": str(message.get("Date", ""))[:100], "text": body[:1400]})
@@ -828,6 +849,8 @@ def _calendar_data(config, workspace, start, end):
             raise ConnectionError("The ICS file could not be opened in the workspace.") from exc
     if provider != "caldav":
         return [request_http("GET", config["url"], headers={"Accept": "text/calendar, application/octet-stream"}).body]
+    from defusedxml import ElementTree
+
     headers = {"Depth": "1", "Content-Type": "application/xml; charset=utf-8", "Accept": "application/xml"}
     if config.get("username"):
         encoded = base64.b64encode(f"{config['username']}:{config['password']}".encode()).decode("ascii")
@@ -856,6 +879,9 @@ def _ical_date(value):
 
 
 def calendar_events(config, args, workspace):
+    import recurring_ical_events
+    from icalendar import Calendar
+
     start, end = calendar_window(args)
     items = []
     try:

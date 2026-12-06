@@ -271,6 +271,30 @@ class CodeIndex:
         except (OSError, WorkspaceError) as exc:
             raise CodeIntelError(str(exc)) from None
 
+    def checkpoint_scope(self, active_file: str | None, project_id: int | None) -> tuple[Path, Path | None]:
+        """Resolve the current Workbench file to a bounded project directory."""
+        workspace_root = self.workspace.root
+        default = self._path(f"projects/project-{project_id}") if project_id else workspace_root
+        if not active_file:
+            return default, None
+        target = self._path(active_file)
+        relative = target.relative_to(workspace_root)
+        top = next(iter(relative.parts), "").casefold()
+        if (not top or top in {"media", "captures"}
+                or any(part.startswith(".") for part in relative.parts) or not target.is_file()):
+            raise CodeIntelError("Select a saved source file inside the workspace project.")
+        for parent in target.parents:
+            if parent == workspace_root:
+                break
+            if any((parent / marker).exists() for marker in ("PROJECT_STATE.md", ".git", "pyproject.toml", "package.json")):
+                return parent, relative
+        if len(relative.parts) <= 2 and top in {"artifacts", "projects"}:
+            return default, relative
+        if len(relative.parts) == 1:
+            return workspace_root, relative
+        depth = 2 if top in {"artifacts", "projects"} else 1
+        return workspace_root.joinpath(*relative.parts[:depth]), relative
+
     def invalidate(self, path=None):
         resolved = self._path(path) if path is not None else None
         with self._lock:

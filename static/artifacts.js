@@ -22,7 +22,18 @@ function completeCodeBlock(raw) {
   return Boolean(closing && closing[1][0] === opening[1][0] && closing[1].length >= opening[1].length);
 }
 
-export function analyzeArtifacts(content, messageKey, streaming = false) {
+export function describeArtifact(info, code, messageKey, position) {
+  const [hint, filename] = info.trim().split(/\s+/);
+  const language = hint.toLowerCase() || detectLanguage(code);
+  if (!Object.hasOwn(languages, language)) return null;
+  const [label, extension] = languages[language];
+  const provided = filename?.split(/[\\/]/).at(-1);
+  const name = provided && /^[\w.-]+$/.test(provided) && provided.toLowerCase().endsWith(`.${extension}`)
+    ? provided : `artifact-${position + 1}.${extension}`;
+  return { key: `${messageKey}-${position}`, label, extension, name, code };
+}
+
+export function analyzeArtifacts(content, messageKey) {
   const source = content.replace(/\r\n?/g, '\n');
   if (!window.marked || !/^(?: {0,3}(?:`{3,}|~{3,})| {4}|\t)/m.test(source)) return { artifacts: [], text: source };
   const artifacts = [];
@@ -34,23 +45,15 @@ export function analyzeArtifacts(content, messageKey, streaming = false) {
     const start = source.indexOf(block.raw, tokenEnd);
     if (start >= 0) tokenEnd = start + block.raw.length;
     if (block.type !== 'code') continue;
-    const position = index++;
-    const [hint, filename] = (block.lang || '').split(/\s+/);
-    const language = hint.toLowerCase() || detectLanguage(block.text);
-    if (!Object.hasOwn(languages, language) || !streaming && !completeCodeBlock(block.raw)) continue;
+    const artifact = describeArtifact(block.lang || '', block.text, messageKey, index++);
+    if (!artifact || !completeCodeBlock(block.raw)) continue;
     if (start >= 0) {
       narrative.push(source.slice(narrativeEnd, start));
       narrativeEnd = tokenEnd;
     }
-    if (streaming && !block.text) continue;
-    const [label, extension] = languages[language];
-    const provided = filename?.split(/[\\/]/).at(-1);
-    const name = provided && /^[\w.-]+$/.test(provided) && provided.toLowerCase().endsWith(`.${extension}`)
-      ? provided : `artifact-${position + 1}.${extension}`;
-    artifacts.push({ key: `${messageKey}-${position}`, label, extension, name, code: block.text });
+    artifacts.push(artifact);
   }
   narrative.push(source.slice(narrativeEnd));
-  if (streaming) return { artifacts, text: narrative.join('') };
   const css = artifacts.filter(({ extension }) => extension === 'css');
   const js = artifacts.filter(({ extension }) => extension === 'js');
   for (const artifact of artifacts) {

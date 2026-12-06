@@ -1,6 +1,6 @@
 {
   "include": ["."],
-  "exclude": [".venv", "**/__pycache__", "private-backups", "superai_workspace"],
+  "exclude": [".venv", "**/__pycache__", "private-backups", "superai_workspace", "runtime", "build", "dist", "mcp-runtime"],
   "venvPath": ".",
   "venv": ".venv",
   "pythonVersion": "3.11",

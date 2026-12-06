@@ -65,13 +65,15 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     }).catch((error) => { target.hidden = true; report(error); });
   }
 
-  function dataForm() {
-    const kind = choice({ weather: 'Weather', stocks: 'Stocks and movers', clock: 'World clock' }, 'weather');
+  function dataForm(initialKind, initialQuery) {
+    const kinds = { weather: 'Weather', stocks: 'Stocks and movers', clock: 'World clock' };
+    const kind = choice(kinds, Object.hasOwn(kinds, initialKind) ? initialKind : 'weather');
     const output = element('div', { className: 'markdown studio-data', 'aria-live': 'polite' });
-    const query = element('input', { maxLength: 400, placeholder: 'Use the saved location' });
+    const placeholders = { weather: 'Use the saved location', stocks: 'Example: NVDA and AAPL', clock: 'Optional time conversion' };
+    const query = element('input', { maxLength: 400, value: initialQuery || '', placeholder: placeholders[kind.value] });
     kind.addEventListener('change', () => {
       query.value = '';
-      query.placeholder = { weather: 'Use the saved location', stocks: 'Example: NVDA and AAPL', clock: 'Optional time conversion' }[kind.value];
+      query.placeholder = placeholders[kind.value];
       output.replaceChildren();
     });
     const form = formWithAction([field('Lookup', kind), field('Query', query)], 'Look up', async () => {
@@ -142,7 +144,7 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     const mode = choice(modes, kind);
     mode.addEventListener('change', () => open(mode.value, options));
     const recent = element('ul', { className: 'dialog-list studio-recent', 'aria-label': 'Recent Studio projects', hidden: true });
-    openDialog('Studio', [field('Studio tool', mode), ...(kind === 'data' ? dataForm() : mediaForm(kind, files, brief)), recent], 'studio-dialog');
+    openDialog('Studio', [field('Studio tool', mode), ...(kind === 'data' ? dataForm(options.dataKind, options.query) : mediaForm(kind, files, brief)), recent], 'studio-dialog');
     listRecent(recent);
   }
 

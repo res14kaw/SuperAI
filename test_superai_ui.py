@@ -167,10 +167,13 @@ class BrowserOllama:
             FENCE + 'js app.js\nwindow.addEventListener("load", () => { document.getElementById("fixture-action").onclick = function () { this.textContent="Changed"; }; });\n' + FENCE,
         ])
         html_split = answer.index("<button")
+        html_detail = answer.index(" onclick=", html_split)
         css_split = answer.index("\n" + FENCE, answer.index("body {"))
         yield {"message": {"content": answer[:html_split]}, "done": False}
         await asyncio.sleep(1.3)
-        yield {"message": {"content": answer[html_split:css_split]}, "done": False}
+        yield {"message": {"content": answer[html_split:html_detail]}, "done": False}
+        await asyncio.sleep(1.3)
+        yield {"message": {"content": answer[html_detail:css_split]}, "done": False}
         await asyncio.sleep(1.3)
         yield {"message": {"content": answer[css_split:]}, "done": True}
 
@@ -219,6 +222,7 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     dialog.get_by_role("button", name="AI Cloud Compute & Free GPUs").click()
     providers = dialog.get_by_label("Cloud provider")
     model = dialog.get_by_label("Model ID")
+    providers.select_option("groq")
     expect(model).to_have_value("openai/gpt-oss-120b")
     providers.select_option("gemini")
     assert model.input_value().startswith("gemini-")
@@ -226,6 +230,11 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(dialog.get_by_label("Cloudflare account ID")).to_be_visible()
     providers.select_option("custom")
     expect(dialog.get_by_label("OpenAI-compatible base URL")).to_be_visible()
+    providers.select_option("cerebras")
+    expect(dialog.get_by_role("link", name="Get Free Trial Key", exact=False)).to_have_attribute("href", "https://cloud.cerebras.ai/")
+    providers.select_option("mistral")
+    expect(dialog.get_by_role("link", name="View API Plans", exact=False)).to_be_visible()
+    expect(dialog.get_by_role("button", name="Test & Connect")).to_be_disabled()
 
     for provider, label, priority, key in (("groq", "Fixture Groq", "1", "gsk_browser_fixture_groq_key"),
                                            ("openrouter", "Fixture OpenRouter", "2", "sk-or-v1-browser_fixture_router_key"),
@@ -646,6 +655,78 @@ def check_custom_agents_and_mcp(page, expect, root):
     hub.get_by_role("button", name="Close dialog").click()
 
 
+def check_flagship_ui(page, expect, root):
+    original = page.request.post(f"{root}/api/threads", data={"title": "Flagship edit fixture"}).json()["id"]
+    thread = f"{root}/api/threads/{original}"
+    response = page.request.post(thread + "/chat", data={"message": "Show an unfinished code fixture"})
+    assert response.ok
+    page.evaluate("(id) => localStorage.setItem('superai-thread', id)", original)
+    paused = []
+    background = (f"{root}/api/status", f"{root}/api/connections")
+
+    def pause(route):
+        paused.append(route)
+
+    for url in background:
+        page.route(url, pause)
+    try:
+        page.reload()
+        first = page.get_by_role("article", name="Your message")
+        expect(first).to_contain_text("Show an unfinished code fixture")
+        assert {route.request.url for route in paused} == set(background)
+        model = page.get_by_label("Chat model", exact=True)
+        expect(model).to_be_disabled()
+        expect(model).to_have_value("")
+    finally:
+        for route in paused:
+            route.continue_()
+        for url in background:
+            page.unroute(url, pause)
+    first.hover()
+    first.get_by_role("button", name="Edit", exact=True).click()
+    first.get_by_label("Edit message text").fill("Summarize the report without tools")
+    first.get_by_role("button", name="Save & regenerate").click()
+    expect(page.get_by_text("The report was summarized locally.", exact=True)).to_be_visible()
+    send = page.get_by_role("button", name="Send message", exact=True)
+    expect(send).to_be_visible()
+    edited = page.evaluate("localStorage.getItem('superai-thread')")
+    assert str(original) != edited
+    assert page.request.get(thread).json()["messages"][0]["content"] == "Show an unfinished code fixture"
+    reply = page.get_by_role("article", name="SuperAI message").last
+    reply.hover()
+    with page.expect_response(lambda item: item.url.endswith("/branch") and item.request.method == "POST") as branch:
+        reply.get_by_role("button", name="Regenerate", exact=True).click()
+    assert branch.value.status == 201
+    branched_id = str(branch.value.json()["thread"]["id"])
+    assert branched_id != edited
+    page.wait_for_function("(id) => localStorage.getItem('superai-thread') === id", arg=branched_id)
+    expect(page.get_by_text("The report was summarized locally.", exact=True)).to_be_visible()
+    expect(send).to_be_visible()
+
+    page.keyboard.press("Control+k")
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_role("heading", name="Command Palette")).to_be_visible()
+    query = dialog.get_by_role("searchbox")
+    query.fill("world clock")
+    query.press("Enter")
+    expect(dialog.get_by_label("Lookup")).to_have_value("clock")
+    dialog.get_by_role("button", name="Close dialog").click()
+    page.keyboard.press("Control+k")
+    query.fill("3d house")
+    query.press("Enter")
+    viewer = page.get_by_role("region", name="3D house model")
+    expect(viewer.get_by_label("Interactive 3D model")).to_be_visible()
+    expect(viewer.get_by_label("Floors")).to_have_value("2")
+    viewer.get_by_label("Floors").fill("3")
+    viewer.get_by_label("Floors").press("Tab")
+    viewer.get_by_label("Open OBJ").set_input_files({
+        "name": "triangle.obj", "mimeType": "text/plain", "buffer": b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+    })
+    expect(viewer.get_by_role("status")).to_contain_text("triangle.obj")
+    page.get_by_role("button", name="Close workbench").click()
+    expect(viewer).not_to_be_visible()
+
+
 def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, system_calls):
     errors, console, bad_http, remote = [], [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -773,7 +854,14 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     expect(page.get_by_text("<em>Raw markup fixture</em>", exact=True)).to_be_visible()
     assert page.locator(".markdown em").count() == 0
     expect(page.get_by_role("complementary", name="Workbench")).to_be_visible()
-    expect(page.get_by_label("Streaming app.html", exact=True)).to_contain_text("<h1>Live app fixture</h1>")
+    streaming_code = page.get_by_label("Streaming app.html", exact=True)
+    expect(streaming_code).to_contain_text("<h1>Live app fixture</h1>")
+    code_text = streaming_code.evaluate_handle("element => element.firstChild")
+    prose = page.get_by_text("Browser workspace fixture.", exact=True)
+    prose_element = prose.element_handle()
+    expect(streaming_code).to_contain_text('<button id="fixture-action"')
+    assert streaming_code.evaluate("(element, text) => element.firstChild === text", code_text)
+    assert prose.evaluate("(element, prior) => element === prior", prose_element)
     expect(page.get_by_role("button", name="Run artifact", exact=True)).to_be_disabled()
     expect(page.get_by_role("button", name="Save to workspace", exact=True)).to_be_disabled()
     expect(page.locator("#artifact-view iframe")).to_have_count(0)
@@ -910,6 +998,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     check_selection_editor(page, expect, root)
     check_custom_agents_and_mcp(page, expect, root)
     check_cloud_research_and_stop(page, expect, root, cloud_calls)
+    check_flagship_ui(page, expect, root)
     page.set_viewport_size({"width": 390, "height": 740})
     page.get_by_role("button", name="Toggle sidebar").click()
     expect(page.get_by_role("button", name="Connections & Extensions")).to_be_visible()
@@ -939,7 +1028,8 @@ def main():
         provider_calls.append((kind, action, arguments))
         return {"sent": True, "fixture": "No network call was made."}
 
-    async def cloud_attempt(config, messages, temperature):
+    async def cloud_attempt(config, messages, temperature, *, pool=None):
+        assert pool is not None
         cloud_calls.append(config["provider"])
         unlocked = "stateless browser fixture" in messages[-1]["content"]
         if unlocked:

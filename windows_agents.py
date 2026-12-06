@@ -804,6 +804,32 @@ def _foreground() -> _App:
     return _App(pid, created, image, (handle,))
 
 
+def _encode_capture(image):
+    image.thumbnail((1920, 1080))
+    with BytesIO() as output:
+        image.save(output, format="PNG")
+        return output.getvalue(), image.size
+
+
+class _MonitorInfo(ct.Structure):
+    _fields_ = [("size", wt.DWORD), ("monitor", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+
+
+def _monitor_bounds(window) -> tuple[int, int, int, int]:
+    monitor_for = _native("user32", "MonitorFromWindow", wt.HMONITOR, wt.HWND, wt.DWORD)
+    information = _native("user32", "GetMonitorInfoW", wt.BOOL, wt.HMONITOR, ct.POINTER(_MonitorInfo))
+    monitor = monitor_for(window, 2)  # MONITOR_DEFAULTTONEAREST
+    details = _MonitorInfo()
+    details.size = ct.sizeof(details)
+    if not monitor or not information(monitor, ct.byref(details)):
+        raise WindowsToolError("Windows could not identify the active display.")
+    rect = details.monitor
+    if not (rect.right > rect.left and rect.bottom > rect.top
+            and (rect.right - rect.left) * (rect.bottom - rect.top) <= 32_000_000):
+        raise WindowsToolError("The active display is unavailable or exceeds the capture size limit.")
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
 def _capture(workspace: Workspace, target: _App, cancellation) -> dict:
     from PIL import ImageGrab
 
@@ -821,11 +847,7 @@ def _capture(workspace: Workspace, target: _App, cancellation) -> dict:
     if _cancelled(cancellation):
         return {"cancelled": True}
     with ImageGrab.grab(window=window) as image:
-        image.thumbnail((1920, 1080))
-        with BytesIO() as output:
-            image.save(output, format="PNG")
-            data = output.getvalue()
-        width, height = image.size
+        data, (width, height) = _encode_capture(image)
     if _foreground() != target:
         raise WindowsToolError("The foreground changed during capture. No capture was saved.")
     if _cancelled(cancellation):
@@ -843,6 +865,36 @@ class WindowsTools:
         self._lock = RLock()
         self._pending: dict[str, tuple[WindowsAction, float, Any]] = {}
         self._undo: dict[str, tuple[str, Path, tuple[_Move, ...]]] = {}
+
+    def capture_monitor(self, cancellation) -> dict:
+        """Capture the single display containing the current foreground window."""
+        if os.name != "nt":
+            raise WindowsToolError("Snap Screen is available in the Windows desktop app.")
+        from PIL import ImageGrab
+
+        if _cancelled(cancellation):
+            return {"cancelled": True}
+        target = _foreground()
+        window = target.windows[0]
+        affinity = wt.DWORD()
+        display_affinity = _native("user32", "GetWindowDisplayAffinity", wt.BOOL, wt.HWND, ct.POINTER(wt.DWORD))
+        if display_affinity(window, ct.byref(affinity)) and affinity.value:
+            raise WindowsToolError("Windows marks the foreground window as protected from screen capture.")
+        set_awareness = _native("user32", "SetThreadDpiAwarenessContext", ct.c_void_p, ct.c_void_p)
+        previous = set_awareness(ct.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        try:
+            bounds = _monitor_bounds(window)
+            with ImageGrab.grab(bbox=bounds, all_screens=True) as image:
+                data, (width, height) = _encode_capture(image)
+        finally:
+            if previous:
+                set_awareness(previous)
+        if _foreground() != target:
+            raise WindowsToolError("The foreground changed during capture. No capture was saved.")
+        if _cancelled(cancellation):
+            return {"cancelled": True}
+        path = self.workspace.write_capture(data, filename="screen")
+        return {"path": path, "width": width, "height": height, "private_image": data}
 
     def specs(self) -> list[dict]:
         if os.name != "nt":

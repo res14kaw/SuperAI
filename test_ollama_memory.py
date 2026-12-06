@@ -92,6 +92,54 @@ class LocalModelSelectionTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.ollama.select_local_model(CODER_MODEL, 8192)
 
+    async def test_startup_prewarm_uses_an_empty_prompt_with_a_bounded_context(self):
+        with (
+            patch.object(self.ollama, "model_list", AsyncMock(return_value=[FAST_LOCAL])),
+            patch.object(self.ollama, "request", AsyncMock(side_effect=[TEXT, {"models": []}, {"done": True}])) as request,
+            patch("ollama_client.available_physical_memory", return_value=8_000_000_000),
+        ):
+            self.assertTrue(await self.ollama.prewarm_local(32768))
+
+        self.assertEqual(request.await_args_list[:2], [
+            call("POST", "/api/show", {"model": DEFAULT_MODEL}), call("GET", "/api/ps"),
+        ])
+        method, endpoint, payload = request.await_args_list[-1].args
+        self.assertEqual((method, endpoint), ("POST", "/api/chat"))
+        self.assertEqual(payload["model"], DEFAULT_MODEL)
+        self.assertEqual(payload["messages"], [])
+        self.assertEqual(payload["options"]["num_ctx"], 8192)
+        self.assertEqual(payload["keep_alive"], "90s")
+
+    async def test_startup_prewarm_skips_resident_models_and_yields_to_chat(self):
+        with (
+            patch.object(self.ollama, "model_list", AsyncMock(return_value=[FAST_LOCAL, {**CODER, "loaded_size": CODER["size"]}])),
+            patch.object(self.ollama, "request", AsyncMock()) as request,
+        ):
+            self.assertFalse(await self.ollama.prewarm_local(8192))
+            request.assert_not_awaited()
+        with (
+            patch.object(self.ollama, "model_list", AsyncMock(return_value=[FAST_LOCAL])),
+            patch.object(self.ollama, "request", AsyncMock(side_effect=[TEXT, {"models": []}])) as request,
+            patch("ollama_client.available_physical_memory", return_value=8_000_000_000),
+        ):
+            self.assertFalse(await self.ollama.prewarm_local(8192, still_idle=lambda: False))
+            request.assert_not_awaited()
+
+    async def test_startup_prewarm_prefers_the_saved_model_and_falls_back_when_memory_is_low(self):
+        for available, expected in ((8_000_000_000, CODER_MODEL), (4_000_000_000, DEFAULT_MODEL)):
+            with (
+                self.subTest(available=available),
+                patch.object(self.ollama, "model_list", AsyncMock(return_value=[CODER, FAST_LOCAL])),
+                patch.object(self.ollama, "request", AsyncMock(return_value=TEXT)) as request,
+                patch.object(self.ollama, "get", AsyncMock(return_value={"models": []})),
+                patch("ollama_client.available_physical_memory", return_value=available),
+            ):
+                request.side_effect = lambda _method, endpoint, _payload: {"done": True} if endpoint == "/api/chat" else TEXT
+                self.assertTrue(await self.ollama.prewarm_local(8192, preferred=CODER_MODEL))
+                self.assertEqual(request.await_args_list[0], call("POST", "/api/show", {"model": CODER_MODEL}))
+                self.assertEqual(request.await_args_list[-1].args[2]["model"], expected)
+                self.assertEqual(sum(args.args[1] == "/api/chat" for args in request.await_args_list), 1)
+
     async def test_does_not_fallback_after_an_unrelated_ollama_error(self):
         with (
             patch.object(self.ollama, "model_list", AsyncMock(return_value=[CODER, LIGHT_CODER])),

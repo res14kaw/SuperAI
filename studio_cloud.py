@@ -13,6 +13,8 @@ import httpx
 from connection_providers import cloud_headers, cloud_url, resolve_cloud_model
 from image_editor import normalize_for_vision
 
+_VISION_ORDER = {"gemini": 0, "openrouter": 1, "huggingface": 2}
+_VISION_MODELS = {"openrouter": "openrouter/free", "huggingface": "Qwen/Qwen3-VL-8B-Instruct"}
 _YOUTUBE = "https://youtube.googleapis.com/upload/youtube/v3/videos"
 _YOUTUBE_HOSTS = {"youtube.googleapis.com", "www.googleapis.com"}
 _YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
@@ -31,12 +33,13 @@ def vision_text(photos: Iterable[Path], prompt: str, candidates: Iterable[dict])
     """Send resized images without metadata only to explicitly enabled Vision providers."""
     user_parts = [{"type": "text", "text": prompt}, *(_image_part(item) for item in photos)]
     ordered = sorted(
-        (dict(candidate) for candidate in candidates if candidate.get("provider") in {"gemini", "openrouter"}),
-        key=lambda candidate: candidate["provider"] != "gemini",
+        (candidate for candidate in candidates if candidate.get("provider") in _VISION_ORDER
+         and candidate.get("free_plan_confirmed") is True),
+        key=lambda candidate: _VISION_ORDER[candidate["provider"]],
     )
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(15, connect=5)) as client:
         for candidate in ordered[:4]:
-            model = "openrouter/free" if candidate["provider"] == "openrouter" else resolve_cloud_model(candidate)
+            model = _VISION_MODELS.get(candidate["provider"]) or resolve_cloud_model(candidate)
             if not model:
                 continue
             headers = cloud_headers(candidate) | {"Accept": "application/json", "Accept-Encoding": "identity"}

@@ -22,6 +22,7 @@ from time import monotonic
 from typing import Any
 from uuid import uuid4
 
+from local_state import PROJECT_DIR
 from osint_defense_mcp import EXTERNAL as DEFENSE_EXTERNAL
 from osint_defense_mcp import SERVER_ID as DEFENSE_SERVER
 from osint_defense_mcp import TOOLS as DEFENSE_TOOLS
@@ -37,7 +38,7 @@ class MCPError(ValueError):
 
 
 _REGISTRY = "https://registry.npmjs.org/"
-_CONFIG = Path(__file__).with_name("mcp_servers.json")
+_CONFIG = PROJECT_DIR / "mcp_servers.json"
 _WIRE_BYTES = 256 * 1024
 _RESULT_CHARS = 16_000
 _REQ_BYTES = 24_000

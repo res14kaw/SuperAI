@@ -6,11 +6,6 @@ from io import BytesIO, StringIO
 from pathlib import PureWindowsPath
 from zipfile import ZipFile
 
-from docx import Document
-from docx.text.paragraph import Paragraph
-from pypdf import PdfReader, apply_configuration
-from pypdf.errors import LimitReachedError
-
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 _MAX_TEXT_CHARS = 2_000_000
 _CHUNK_SIZE = 1400
@@ -79,6 +74,9 @@ def _pdf_pages(reader):
 def _read_pdf(data):
     if b"%PDF-" not in data[:1024]:
         raise ValueError("The file does not have a valid PDF header.")
+    from pypdf import PdfReader, apply_configuration
+    from pypdf.errors import LimitReachedError
+
     try:
         with apply_configuration(
             array_based_stream_maximum_output_length=_MAX_PDF_PAGE_STREAM,
@@ -103,6 +101,8 @@ def _read_pdf(data):
 
 
 def _docx_blocks(document):
+    from docx.text.paragraph import Paragraph
+
     for block in document.iter_inner_content():
         if isinstance(block, Paragraph):
             yield block.text
@@ -112,6 +112,8 @@ def _docx_blocks(document):
 
 
 def _read_docx(data):
+    from docx import Document
+
     try:
         with ZipFile(BytesIO(data)) as archive:
             members = archive.infolist()
