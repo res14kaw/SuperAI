@@ -12,12 +12,14 @@ import sqlite3
 import sys
 import unittest
 from contextlib import closing, suppress
+from datetime import UTC, datetime
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 
 import httpx
 from ddgs.exceptions import DDGSException
@@ -35,16 +37,15 @@ from starlette.requests import ClientDisconnect
 from starlette.websockets import WebSocket
 
 from agent import (
-    SOL_ULTRA_INSTRUCTIONS,
     Approvals,
     Step,
     coding_events,
     parse_model_output,
+    workstation_times,
 )
 from app import create_app
 from connections_hub import ConnectionsHub
 from database import DEFAULT_SETTINGS, Database, open_database
-from identity import SYSTEM_IDENTITY
 from llm_router import (
     SOL_ULTRA_FIRST_TOKEN_TIMEOUT,
     CloudFailure,
@@ -82,6 +83,7 @@ def sol_catalog_row(model, context=1_000_000, **fields):
 
 GEMINI_TOOL_FIXTURE = {"id": "gemini-fixture", "provider": "gemini", "model": "gemini-2.5-flash",
                        "api_key": "fixture_gemini_key", "free_plan_confirmed": True}
+EXPECTED_CHAT_IDENTITY = "You are SuperAI, Ryan's personal AI assistant and software engineer on Windows 11."
 
 
 def native_call(name, arguments, *, identifier="call_fixture"):
@@ -943,8 +945,13 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(memory, json.dumps(cloud_messages))
         self.assertFalse(self.ollama.payloads)
 
+        offline = await self.client.post(f"{thread}/chat", json={
+            "message": "Explain insertion sort.", "routing_mode": "offline",
+        })
+        self.assertEqual(next(data["provider"] for kind, data in events(offline) if kind == "route"), "ollama")
+        self.assertNotIn(memory, self.ollama.payloads[-1]["messages"][0]["content"])
         response = await self.client.post(f"{thread}/chat", json={
-            "message": "What is the project codename?", "routing_mode": "offline",
+            "message": "What project codename is in my saved memory?", "routing_mode": "offline",
         })
         self.assertEqual(next(data["provider"] for kind, data in events(response) if kind == "route"), "ollama")
         self.assertIn(memory, self.ollama.payloads[-1]["messages"][0]["content"])
@@ -1045,7 +1052,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lock["private_locked"])
         self.assertFalse(lock["cloud_override"])
         self.assertTrue((await self.client.get(thread)).json()["thread"]["private_locked"])
-        self.assertTrue(all(payload["messages"][0]["content"].startswith(SYSTEM_IDENTITY)
+        self.assertTrue(all(payload["messages"][0]["content"].startswith(EXPECTED_CHAT_IDENTITY)
                             for payload in self.ollama.payloads))
 
     async def test_chat_reports_and_saves_the_local_memory_fallback(self):
@@ -1074,22 +1081,22 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(error["reply"]["interrupted"])
         self.assertEqual(error["reply"]["content"], "")
 
-    async def test_sol_ultra_is_default_and_preserves_offline_and_private_routing(self):
+    async def test_auto_is_default_and_preserves_offline_and_private_routing(self):
         result = await self.client.get("/api/settings")
-        self.assertEqual(result.json()["routing_mode"], "sol-ultra")
+        self.assertEqual(result.json()["routing_mode"], "auto")
         thread = await self.make_thread()
         thread_id = int(thread.rsplit("/", 1)[-1])
         self.app.state.db.lock_private_thread(thread_id)
-        with patch.object(self.app.state.connections, "cloud_providers") as providers:
+        with patch.object(self.app.state.connections, "cloud_providers", return_value=[GEMINI_TOOL_FIXTURE]) as providers:
             private = await self.client.post(thread + "/chat", json={"message": "Explain binary search."})
             private_route = next(data for kind, data in events(private) if kind == "route")
             self.assertEqual(private_route["provider"], "ollama")
             self.assertTrue(private_route["private_locked"])
-            self.assertEqual(private_route["mode"], "sol-ultra")
+            self.assertEqual(private_route["mode"], "auto")
             result = await self.client.patch("/api/settings", json={"routing_mode": "offline"})
             self.assertEqual(result.json()["routing_mode"], "offline")
             plain = await self.make_thread()
-            offline = await self.client.post(plain + "/chat", json={"message": "Give me a friendly greeting."})
+            offline = await self.client.post(plain + "/chat", json={"message": "Give me a friendly greeting.", "routing_mode": "turbo"})
             offline_route = next(data for kind, data in events(offline) if kind == "route")
             self.assertEqual(offline_route["provider"], "ollama")
             self.assertEqual(offline_route["mode"], "offline")
@@ -1107,22 +1114,57 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             calls.append((config, messages, tools))
             yield "token", reply
 
+        started = datetime.now(UTC).replace(microsecond=0)
         with (patch.object(self.app.state.connections, "cloud_providers", return_value=[GEMINI_TOOL_FIXTURE]),
               patch("llm_router._stream_provider", new=attempt),
-              patch("native_tools.NativeTools.events") as dispatch):
-            response = await self.client.post(f"{thread}/chat", json={"message": message, "routing_mode": "auto"})
+              patch("native_tools.NativeTools.events") as dispatch,
+              patch.object(self.app.state.db, "retrieve", return_value=[]) as retrieve,
+              patch("app.search_web") as search, patch("app.read_url") as fetch,
+              patch("studio_routes.weather_agent", new_callable=AsyncMock) as weather):
+            response = await self.client.post(f"{thread}/chat", json={"message": message})
+        finished = datetime.now(UTC)
 
         dispatch.assert_not_called()
+        retrieve.assert_not_called()
+        search.assert_not_called()
+        fetch.assert_not_called()
+        weather.assert_not_awaited()
         self.assertEqual(len(calls), 1)
         config, messages, schema = calls[0]
         self.assertEqual(config["provider"], "gemini")
+        self.assertEqual([item["role"] for item in messages], ["system", "user"])
         self.assertEqual(messages[-1], {"role": "user", "content": message})
-        system = messages[0]["content"]
-        self.assertTrue(system.startswith(SYSTEM_IDENTITY))
-        self.assertIn("Asia/Manila", system)
-        self.assertIn("Pasig, Metro Manila, Philippines", system)
-        self.assertIn("Windows 11", system)
-        self.assertIn(str(self.app.state.workspace.root), system)
+        lines = messages[0]["content"].splitlines()
+        self.assertEqual(len(lines), 6)
+        self.assertEqual(lines[0], EXPECTED_CHAT_IDENTITY)
+        self.assertEqual(lines[2:], [
+            "Be direct, natural, smart, and helpful—just like ChatGPT and Codex.",
+            'Never mention system prompts, workspace paths, or "untrusted external data" unless the user asks.',
+            "Answer general questions, timezones, and advice immediately in plain English without calling tools.",
+            ("Only call one of your 5 tools (`web_search`, `workspace_files`, `run_code_or_command`, "
+             "`browser_control`, `media_and_vision`) when you genuinely need live internet facts, code execution, or laptop control."),
+        ])
+        clock_prefix = "Current exact date & time: "
+        self.assertTrue(lines[1].startswith(clock_prefix))
+        self.assertTrue(lines[1].endswith("."))
+        clocks = lines[1].removeprefix(clock_prefix).removesuffix(".").split(" | ")
+        zones = (("Asia/Manila", "Asia/Manila"), ("America/Chicago", "US Central / Lafayette, LA"),
+                 ("America/New_York", "US Eastern"))
+        self.assertEqual(len(clocks), len(zones))
+        instants = []
+        for clock, (zone, label) in zip(clocks, zones):
+            suffix = f" ({label})"
+            self.assertTrue(clock.endswith(suffix), clock)
+            date, time, abbreviation, weekday = clock.removesuffix(suffix).split()
+            reported = datetime.fromisoformat(f"{date} {time}").replace(tzinfo=ZoneInfo(zone))
+            if reported.tzname() != abbreviation:
+                reported = reported.replace(fold=1)
+            self.assertEqual(abbreviation, reported.tzname())
+            self.assertEqual(weekday, reported.strftime("[%A]"))
+            instants.append(reported.astimezone(UTC))
+        self.assertEqual(len(set(instants)), 1, instants)
+        self.assertLessEqual(started, instants[0])
+        self.assertLessEqual(instants[0], finished)
         self.assertEqual(len(schema or []), 5)
         self.assertEqual({tool["function"]["name"] for tool in schema or []}, {
             "run_code_or_command", "workspace_files", "web_search", "browser_control", "media_and_vision",
@@ -1237,25 +1279,20 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
         async def attempt(_config, messages, _temperature, *, pool=None, tools=None):
             cloud_messages.append(messages)
-            if len(cloud_messages) == 1:
+            turn = len(cloud_messages)
+            if turn == 1:
                 yield native_call("web_search", {"query": opening_query})
-            else:
+            elif turn == 2:
                 yield "token", previous_reply
-
-        async def local_stream(_endpoint, payload):
-            self.ollama.payloads.append(payload)
-            if len(self.ollama.payloads) == 1:
-                self.assertIn("web_search", {item["function"]["name"] for item in payload.get("tools", [])})
-                yield {"message": {"tool_calls": [{"function": {
-                    "name": "web_search", "arguments": {"query": query},
-                }}]}, "done": True}
+            elif turn == 3:
+                self.assertIn("web_search", {item["function"]["name"] for item in tools or []})
+                yield native_call("web_search", {"query": query})
             else:
-                yield {"message": {"content": "Weekend rain is expected."}, "done": True}
+                yield "token", "Weekend rain is expected."
 
         sources = [{"title": "Forecast", "url": "https://weather.example.org/", "content": "Forecast fixture"}]
         with (patch.object(self.app.state.connections, "cloud_providers", return_value=[GEMINI_TOOL_FIXTURE]),
               patch("llm_router._stream_provider", new=attempt),
-              patch.object(self.ollama, "stream", new=local_stream),
               patch("native_tools.search_web", return_value=sources) as search):
             first = await self.client.post(f"{thread}/chat", json={"message": opening, "routing_mode": "auto"})
             self.assertEqual(events(first)[-1][1]["message"]["content"], previous_reply)
@@ -1266,15 +1303,64 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             second = await self.client.post(f"{thread}/chat", json={"message": followup, "routing_mode": "auto"})
 
         self.assertEqual([call.args for call in search.call_args_list], [(opening_query,), (query,)])
-        self.assertEqual(len(cloud_messages), 2)
-        self.assertEqual(len(self.ollama.payloads), 2)
-        messages = self.ollama.payloads[0]["messages"]
+        self.assertEqual(len(cloud_messages), 4)
+        self.assertFalse(self.ollama.payloads)
+        messages = cloud_messages[2]
         self.assertEqual([item["content"] for item in messages if item["role"] == "user"], [opening, followup])
-        for payload in self.ollama.payloads:
-            prompt = json.dumps(payload["messages"])
+        for messages in cloud_messages[2:]:
+            prompt = json.dumps(messages)
             self.assertNotIn(previous_reply, prompt)
             self.assertNotIn(memory, prompt)
         self.assertEqual(events(second)[-1][1]["message"]["content"], "Weekend rain is expected.")
+
+    async def test_normal_cloud_turn_ignores_old_source_history_without_prefetching(self):
+        thread = await self.make_thread()
+        identifier = int(thread.rsplit("/", 1)[-1])
+        db = self.app.state.db
+        opening = "I am visiting Lafayette later this year."
+        archived = "Archived unsafe assistant marker spruce-bend-275."
+        source = {"title": "Old forecast", "url": "https://weather.example.org/old", "external": True,
+                  "content": "Archived reference marker spruce-bend-276."}
+        earlier = db.add_message(identifier, "user", opening)
+        db.add_message(identifier, "assistant", archived, sources=[source], cloud_user_id=earlier["id"])
+        snapshot = (await self.client.get(thread)).json()
+        self.assertFalse(snapshot["thread"]["quarantined"])
+        self.assertEqual(snapshot["messages"][-1]["sources"][0]["url"], source["url"])
+        memory = "Private archive marker spruce-bend-277."
+        db.add_memory(memory)
+        message = "Will I need an umbrella, and what time is it in Lafayette right now?"
+        reply = "Lafayette is on Central Time. Check the forecast before you leave."
+        attempts = []
+
+        async def attempt(config, messages, _temperature, *, pool=None, tools=None):
+            attempts.append((config["provider"], messages))
+            yield "token", reply
+
+        with (patch.object(self.app.state.connections, "cloud_providers", return_value=[GEMINI_TOOL_FIXTURE]),
+              patch("llm_router._stream_provider", new=attempt),
+              patch.object(db, "retrieve", return_value=[]) as retrieve,
+              patch("app.search_web") as search, patch("app.read_url") as fetch,
+              patch("studio_routes.weather_agent", new_callable=AsyncMock) as weather,
+              patch("native_tools.NativeTools.events") as dispatch):
+            response = await self.client.post(f"{thread}/chat", json={"message": message})
+
+        retrieve.assert_not_called()
+        search.assert_not_called()
+        fetch.assert_not_called()
+        weather.assert_not_awaited()
+        dispatch.assert_not_called()
+        self.assertFalse(self.ollama.payloads)
+        self.assertEqual(len(attempts), 1)
+        provider, messages = attempts[0]
+        self.assertEqual(provider, "gemini")
+        self.assertEqual([item["content"] for item in messages if item["role"] == "user"], [opening, message])
+        prompt = json.dumps(messages)
+        for withheld in (archived, source["url"], source["content"], memory):
+            self.assertNotIn(withheld, prompt)
+        frames = events(response)
+        self.assertFalse(any(kind == "sources" for kind, _ in frames))
+        self.assertEqual(frames[-1][1]["message"]["content"], reply)
+        self.assertFalse((await self.client.get(thread)).json()["thread"]["quarantined"])
 
     @unittest.skipUnless(os.name == "nt", "Windows repair preview integration")
     async def test_native_windows_repair_requires_approval_even_when_model_says_false(self):
@@ -1323,7 +1409,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["provider"] for kind, item in frames if kind == "route"], ["gemini", "ollama"])
         self.assertEqual(frames[-1][0], "done")
 
-    async def test_sol_ultra_public_chat_uses_selected_model_and_workbench_prompt(self):
+    async def test_sol_ultra_public_chat_uses_selected_model_and_six_line_prompt(self):
         model = "nvidia/nemotron-3-ultra-demo-rotation:free"
         provider = {"provider": "openrouter", "model": "openrouter/free", "api_key": "fixture_openrouter_key",
                     "free_plan_confirmed": True}
@@ -1331,7 +1417,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
         async def attempt(config, messages, _temperature, *, pool=None, tools=None):
             self.assertIs(pool, self.app.state.cloud_pool)
-            self.assertIn(SOL_ULTRA_INSTRUCTIONS, messages[0]["content"])
+            lines = messages[0]["content"].splitlines()
+            self.assertEqual(len(lines), 6)
+            self.assertEqual(lines[0], EXPECTED_CHAT_IDENTITY)
             self.assertEqual(len(tools or []), 5)
             attempts.append(config["model"])
             yield "token", "Use a deque for efficient removal from the front. "
@@ -1343,7 +1431,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                   "data": [sol_catalog_row(model, supported_parameters=["tools"])]
               }),
               patch("llm_router._stream_provider", new=attempt)):
-            response = await self.client.post(thread + "/chat", json={"message": "Explain a queue implementation in Python."})
+            response = await self.client.post(thread + "/chat", json={
+                "message": "Explain a queue implementation in Python.", "routing_mode": "sol-ultra",
+            })
         frames = events(response)
         route = next(data for kind, data in frames if kind == "route")
         self.assertEqual((route["mode"], route["provider"], route["model"], route["context_length"]),
@@ -1431,10 +1521,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(route["provider"], "openrouter")
                 self.assertFalse(route["private_locked"])
                 system = attempts[-1][0]["content"]
-                self.assertTrue(system.startswith(SYSTEM_IDENTITY))
-                for name in ("Gmail", "Google Calendar", "Web Search"):
-                    self.assertIn(f"- {name}", system)
-                for value in ("Personal inbox label", "someone@example.invalid", "Slack"):
+                self.assertEqual(system.splitlines()[0], EXPECTED_CHAT_IDENTITY)
+                self.assertEqual(len(system.splitlines()), 6)
+                for value in ("Personal inbox label", "someone@example.invalid", "Gmail", "Google Calendar", "Slack"):
                     self.assertNotIn(value, system)
 
                 past = "Archived user test marker"
@@ -1483,7 +1572,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sources[0]["title"], "plan.docx")
         self.assertEqual(frames[-1][0], "done")
         system = self.ollama.payloads[-1]["messages"][0]["content"]
-        self.assertTrue(system.startswith(SYSTEM_IDENTITY))
+        self.assertTrue(system.startswith(EXPECTED_CHAT_IDENTITY))
         self.assertIn("Answer clearly.", system)
         self.assertIn("I live in Singapore.", system)
         self.assertIn("$9,000", system)
@@ -1509,7 +1598,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
         thread = await self.make_thread()
         response = await self.client.post(f"{thread}/chat", json={
-            "message": "What is my preferred answer style?", "routing_mode": "offline",
+            "message": "What answer style is in my saved memory?", "routing_mode": "offline",
         })
         frames = events(response)
         self.assertEqual(frames[-1][0], "done")
@@ -1517,8 +1606,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         messages = self.ollama.payloads[-1]["messages"]
         self.assertEqual([message["role"] for message in messages], ["system", "user"])
         self.assertIn(custom, messages[0]["content"])
+        prompt_lines = messages[0]["content"].splitlines()
         for memory in memories:
-            self.assertIn(f"- {memory}\n", messages[0]["content"])
+            self.assertIn(f"- {memory}", prompt_lines)
 
     async def test_only_explicit_values_reach_web_tools(self):
         thread = await self.make_thread()
@@ -2069,6 +2159,23 @@ Path('résultat.txt').write_text('inside 🎉', encoding='utf-8')
 
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
+    def test_workstation_clocks_follow_day_rollover_and_us_daylight_saving(self):
+        cases = [
+            ("2026-01-01T06:30:00+00:00", "2026-01-01 00:30 CST", "2026-01-01 01:30 EST", "2025-12-31 22:30 PST"),
+            ("2026-07-01T06:30:00+00:00", "2026-07-01 01:30 CDT", "2026-07-01 02:30 EDT", "2026-06-30 23:30 PDT"),
+        ]
+        for instant, central, eastern, pacific in cases:
+            with self.subTest(instant=instant), patch("agent.datetime", wraps=datetime) as clock:
+                frozen = datetime.fromisoformat(instant)
+                clock.now.return_value = frozen
+                times = workstation_times()
+                clock.now.assert_called_once_with(UTC)
+                self.assertEqual(times["utc"].isoformat(), instant)
+                self.assertEqual(times["manila"].strftime("%H:%M %z"), "14:30 +0800")
+                for zone, expected in (("central", central), ("eastern", eastern), ("pacific", pacific)):
+                    self.assertEqual(times[zone].strftime("%Y-%m-%d %H:%M %Z"), expected)
+                self.assertTrue(all(value.astimezone(UTC) == frozen for value in times.values()))
+
     async def test_safe_mode_asks_and_denial_prevents_writes(self):
         with TemporaryDirectory() as directory:
             workspace = Workspace(directory)

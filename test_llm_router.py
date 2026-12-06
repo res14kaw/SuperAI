@@ -445,6 +445,48 @@ class NativeToolRouterTests(unittest.IsolatedAsyncioTestCase):
         tools = options.pop("tools", self.tools)
         return [event async for event in stream_tool_turn(messages, providers, tools, **options)]
 
+    async def test_auto_tries_gemini_first_and_uses_the_retired_flash_replacement(self):
+        calls = []
+
+        def responder(request):
+            calls.append((request.headers["host"], json.loads(request.content)["model"]))
+            return provider_stream(native_frame({"content": "Gemini answer."}, "stop"))
+
+        with http_fixture(responder), patch("connection_providers._online_model_ids") as catalog:
+            frames = await self.turn([cloud("openrouter", 1), cloud("gemini", 20, model="gemini-2.5-flash")])
+
+        catalog.assert_not_called()
+        self.assertEqual(calls, [("generativelanguage.googleapis.com", "gemini-3.5-flash-lite")])
+        self.assertEqual(frames[0][1]["model"], "gemini-3.5-flash-lite")
+
+    async def test_auto_falls_back_to_openrouter_when_gemini_is_down(self):
+        calls = []
+
+        def responder(request):
+            calls.append(request.headers["host"])
+            if request.headers["host"] == "generativelanguage.googleapis.com":
+                return httpx.Response(503)
+            return provider_stream(native_frame({"content": "OpenRouter answer."}, "stop"))
+
+        with http_fixture(responder):
+            frames = await self.turn([cloud("openrouter", 1), cloud("gemini", 20)])
+
+        self.assertEqual(calls, ["generativelanguage.googleapis.com", "openrouter.ai"])
+        self.assertEqual([body["provider"] for event, body in frames if event == "route"], ["openrouter"])
+
+    async def test_explicit_sol_ultra_still_tries_openrouter_before_gemini(self):
+        calls = []
+
+        def responder(request):
+            calls.append(request.headers["host"])
+            return provider_stream(native_frame({"content": "Sol-Ultra answer."}, "stop"))
+
+        with http_fixture(responder), patch("llm_router.get_live_sol_ultra_models", return_value=()):
+            frames = await self.turn([cloud("gemini", 1), cloud("openrouter", 20)], mode="sol-ultra")
+
+        self.assertEqual(calls, ["openrouter.ai"])
+        self.assertEqual(frames[0][1]["provider"], "openrouter")
+
     async def test_split_tool_call_pins_free_model_and_sends_result_once(self):
         requests = []
         reasoning = {"type": "reasoning.encrypted", "data": "provider-metadata", "index": 0}
@@ -490,8 +532,8 @@ class NativeToolRouterTests(unittest.IsolatedAsyncioTestCase):
                     "function": {"name": "web_search", "arguments": "{"}}]}))
             return provider_stream(native_frame({"content": "Gemini answer."}, "stop"), b"data: [DONE]\n\n")
 
-        with http_fixture(responder):
-            frames = await self.turn([cloud("openrouter", 1), cloud("gemini", 2)])
+        with http_fixture(responder), patch.dict("llm_router._LATENCIES", clear=True):
+            frames = await self.turn([cloud("openrouter", 1), cloud("gemini", 2)], mode="turbo")
         self.assertEqual([body["provider"] for event, body in frames if event == "route"], ["gemini"])
         self.assertNotIn("tool_calls", [name for name, _ in frames])
 

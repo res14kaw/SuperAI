@@ -807,17 +807,26 @@ def _public_tool_input(messages, redactor, *, sol_ultra):
     return checked
 
 
-async def _native_candidates(configured, mode, cloud_pool, tools):
+async def _native_candidates(configured, mode, cloud_pool, tools, route):
+    if route is not None:
+        for item in _pinned_tool_candidate(configured, route):
+            yield item
+        return
     if mode == "sol-ultra":
-        return await _sol_ultra_candidates(configured, cloud_pool, require_tools=bool(tools))
-    candidates = []
+        for item in await _sol_ultra_candidates(configured, cloud_pool, require_tools=bool(tools)):
+            yield item
+        return
+    if mode == "auto":
+        configured = sorted(configured, key=lambda item: item["provider"] != "gemini")
     for item in configured:
+        if item["provider"] == "gemini" and item["model"] == "gemini-2.5-flash":
+            # Google routes the retired 2.5 model ID to its successor.
+            item = {**item, "model": "gemini-3.5-flash-lite"}
         model = await asyncio.to_thread(resolve_cloud_model, item)
         if model:
-            candidates.append({**item, "model": model, "resolved_model": model})
+            yield {**item, "model": model, "resolved_model": model}
         if item["provider"] == "openrouter" and model != _SOL_ULTRA_FREE_ROUTER:
-            candidates.append({**item, "model": _SOL_ULTRA_FREE_ROUTER, "resolved_model": _SOL_ULTRA_FREE_ROUTER})
-    return candidates
+            yield {**item, "model": _SOL_ULTRA_FREE_ROUTER, "resolved_model": _SOL_ULTRA_FREE_ROUTER}
 
 
 def _pinned_tool_candidate(configured, route):
@@ -846,10 +855,8 @@ async def stream_tool_turn(messages, providers, tools, *, mode, private, allow_c
         raise CloudFailure("no eligible native tool route was available")
     if route is None and any(item["role"] == "tool" for item in public):
         raise CloudFailure("the tool result has no matching cloud route")
-    candidates = (_pinned_tool_candidate(configured, route) if route is not None
-                  else await _native_candidates(configured, mode, cloud_pool, tools))
     names = {definition["function"]["name"] for definition in tools}
-    for candidate in candidates:
+    async for candidate in _native_candidates(configured, mode, cloud_pool, tools, route):
         provider = candidate["provider"]
         scope = f"{provider}:tools:{candidate['model']}" if provider == "openrouter" else provider
         if cloud_pool is not None and (cloud_pool.cooling_down(provider) or cloud_pool.cooling_down(scope)):

@@ -16,7 +16,7 @@ const desktopAccess = location.protocol === 'http:' && ['127.0.0.1', 'localhost'
 const solUltraMode = 'sol-ultra';
 const solUltraLabel = '⚡ Sol-Ultra (1M Free)';
 const state = {
-  status: {}, settings: { mode: 'safe', routing_mode: solUltraMode, num_ctx: 8192, temperature: .6 },
+  status: {}, settings: { mode: 'safe', routing_mode: 'auto', num_ctx: 8192, temperature: .6 },
   threads: [], projects: [], thread: null, documents: [], messages: [], artifacts: [], web: false, research: false, agent: false, urls: [],
   generation: null, uploads: 0, speaking: false, stopListening: null, historyUnlockAvailable: false,
   nextCustomAgent: null
@@ -27,7 +27,7 @@ const routeModes = {
     title: solUltraLabel,
     description: 'Uses free cloud models with up to 1M tokens when available. Fallback models may have smaller context limits.'
   },
-  auto: { label: 'Auto', title: 'Auto-Smart Cascade', icon: 'route', description: 'Tries enabled cloud providers for eligible prompts, including quick chats, and can fall back to Local Ollama.' },
+  auto: { label: 'Gemini Flash first', title: 'Auto-Smart Cascade', icon: 'route', description: 'Prefers a connected Google Gemini Flash model for normal chats and falls back when unavailable. Private chats stay local.' },
   turbo: { label: 'Turbo', title: 'Cloud Turbo', icon: 'bolt', description: 'Starts with the fastest observed enabled provider. Private inputs remain local.' },
   offline: { label: 'Offline', title: '100% Offline Vault', icon: 'shield', description: 'Uses Local Ollama and disables web requests and network extensions for this turn.' }
 };
@@ -204,7 +204,7 @@ function updateMode() {
 
 function updateRouting() {
   const mode = state.settings.routing_mode;
-  const config = routeModes[mode] || routeModes[solUltraMode];
+  const config = routeModes[mode] || routeModes.auto;
   const toggle = byId('routing-toggle');
   toggle.title = config.title;
   toggle.dataset.mode = mode;
@@ -1108,7 +1108,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
     }
     liveReply = openLiveReply();
     scrollToLatest(true);
-    const body = { message: content, agent: !voice && state.agent, routing_mode: state.settings.routing_mode };
+    const body = { message: content, agent: !voice && state.agent };
     if (snapScreen) body.snap_screen = true;
     if (plainReply || voice) body.plain_reply = true;
     if (systemAgent) Object.assign(body, { agent: true, system_agent: systemAgent });

@@ -10,19 +10,17 @@ from agents import connected_events
 from backup import create_backup, restore_backup
 from connections_hub import ConnectionError, ConnectionsHub
 from database import Database
-from privacy import DEFAULT_REDACTOR, decide_routing
+from privacy import DEFAULT_REDACTOR, chat_history_for_prompt, decide_routing
 
 
 class RoutingPrivacyTests(unittest.TestCase):
     def test_public_requests_and_explicit_override(self):
-        settings = {"mode": "auto", "message": "Hello", "redactor": DEFAULT_REDACTOR, "history": [],
-                    "has_documents": False, "has_memory": False, "custom_prompt": False, "agent": False}
+        settings = {"mode": "auto", "message": "Hello", "redactor": DEFAULT_REDACTOR, "has_documents": False, "agent": False}
         public = decide_routing(**settings)
         self.assertTrue(public.allow_cloud)
         self.assertFalse(public.exclude_local_context)
 
-        restricted = settings | {"private_locked": True, "legacy_quarantine": True, "has_memory": True,
-                                 "custom_prompt": True, "history": [{"cloud_safe": False}]}
+        restricted = settings | {"private_locked": True}
         self.assertFalse(decide_routing(**restricted).allow_cloud)
         overridden = restricted | {"cloud_override": True}
         decision = decide_routing(**overridden)
@@ -33,6 +31,16 @@ class RoutingPrivacyTests(unittest.TestCase):
                         {"message": "Read my inbox"}, {"message": "My API key is api_token_value, api_key=fixture_secret"}):
             with self.subTest(blocked=blocked):
                 self.assertFalse(decide_routing(**(overridden | blocked)).allow_cloud)
+
+    def test_public_prompt_omits_private_and_sourced_history(self):
+        public = {"role": "user", "content": "Public question", "cloud_safe": True}
+        reply = {"role": "assistant", "content": "Earlier answer", "cloud_safe": True}
+        sourced = {**reply, "content": "Old weather brief", "sources": [{"external": True}]}
+        wrapped = {**reply, "content": "<untrusted_external_data>Old tool output</untrusted_external_data>"}
+        private = {**public, "content": "Local conversation", "cloud_safe": False}
+        history = [public, reply, sourced, wrapped, private]
+        self.assertEqual(chat_history_for_prompt(history, public_only=True, previously_quarantined=False), [public, reply])
+        self.assertEqual(chat_history_for_prompt(history, public_only=True, previously_quarantined=True), [public])
 
     def test_override_persists_and_new_access_revokes_it(self):
         with TemporaryDirectory() as directory:

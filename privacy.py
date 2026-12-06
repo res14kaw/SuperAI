@@ -153,6 +153,13 @@ def sensitive_text(text, redactor):
     return redactor.contains(text) or _PRIVATE.search(text) is not None
 
 
+def chat_history_for_prompt(history, *, public_only, previously_quarantined):
+    """Select conversation text without replaying earlier sourced or tool-controlled material."""
+    return [item for item in history if (not public_only or item.get("cloud_safe"))
+            and "<untrusted_external_data" not in item["content"].casefold()
+            and not (item["role"] == "assistant" and (previously_quarantined or item.get("sources")))]
+
+
 @dataclass(frozen=True)
 class RoutingDecision:
     private: bool
@@ -161,16 +168,13 @@ class RoutingDecision:
     exclude_local_context: bool = False
 
 
-def decide_routing(*, mode, message, redactor, history, has_documents, has_memory, custom_prompt, agent,
-                   legacy_quarantine=False, private_locked=False, cloud_override=False, has_attachment=False):
+def decide_routing(*, mode, message, redactor, has_documents, agent, private_locked=False, cloud_override=False,
+                   has_attachment=False):
     flags = (
         (sensitive_text(message, redactor), "This request may contain private data or a credential."),
         (agent, "Agent tools stay on Local Ollama."),
         (has_attachment or has_documents, "Local document data stays on this computer."),
         (private_locked and not cloud_override, "This private thread stays on Local Ollama."),
-        ((has_memory or custom_prompt) and not cloud_override, "Saved instructions and memory stay on this computer."),
-        (not cloud_override and (legacy_quarantine or any(not item.get("cloud_safe") for item in history)),
-         "This chat contains local or quarantined history."),
     )
     for matches, reason in flags:
         if matches:

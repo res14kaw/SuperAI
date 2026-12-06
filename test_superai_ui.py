@@ -303,8 +303,9 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
         expect(page.get_by_role("button", name=f"Inference routing, {current}", exact=True)).to_be_visible()
 
     sol_ultra = "⚡ Sol-Ultra (1M Free)"
+    default_routing = "Gemini Flash first"
     research = page.locator("#research-toggle")
-    select_routing(sol_ultra, "100% Offline Vault", "Offline")
+    select_routing(default_routing, "100% Offline Vault", "Offline")
     expect(research).to_be_disabled()
     expect(page.get_by_role("button", name="Web", exact=True)).to_be_disabled()
     expect(page.get_by_role("button", name="Read web URLs", exact=True)).to_be_disabled()
@@ -318,7 +319,9 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     assert update.value.json()["routing_mode"] == "sol-ultra"
     expect(dialog).not_to_be_visible()
     expect(draft).to_be_focused()
-    select_routing(sol_ultra, "Auto-Smart Cascade", "Auto")
+    select_routing(sol_ultra, "Auto-Smart Cascade", default_routing)
+    agent.click()
+    open_composer_tools()
     research.click()
     draft.fill("Compare the published release notes for Example Project and provide a research report.")
     send.click()
@@ -341,19 +344,24 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     cloud_activity.locator("summary").click()
     assert cloud_calls == ["groq", "openrouter"]
 
-    agent.click()
-    draft.fill("Summarize the report without tools.")
-    send.click()
-    expect(page.get_by_text("The report was summarized locally.", exact=True)).to_be_visible()
     quarantined = page.locator(".route-quarantine")
     expect(quarantined.locator("summary")).to_have_text("Quarantined content")
     expect(page.locator(".markdown").get_by_text("Tools paused for quarantined content")).not_to_be_visible()
     quarantined.locator("summary").click()
     expect(quarantined.get_by_text("Tools paused for quarantined content", exact=True)).to_be_visible()
     agent.click()
+    draft.fill("Tell me one thing you can help with in this public follow-up fixture.")
+    send.click()
+    follow_up = page.locator(".message.assistant").last
+    expect(follow_up.get_by_text("I can help you plan a project.", exact=True)).to_be_visible()
+    expect(follow_up.locator(".message-routing")).not_to_be_visible()
+    expect(follow_up.locator(".reply-status-history")).not_to_be_visible()
+    expect(send).to_be_visible()
+    assert cloud_calls == ["groq", "openrouter", "groq", "openrouter"]
+    public_calls = list(cloud_calls)
 
     page.locator("#new-thread").click()
-    select_routing("Auto", "Cloud Turbo", "Turbo")
+    select_routing(default_routing, "Cloud Turbo", "Turbo")
     vault_badge = page.get_by_text("Private Vault Thread (Local Locked)", exact=True)
     expect(vault_badge).not_to_be_visible()
     page.locator("#document-input").set_input_files({"name": "test-notes.txt", "mimeType": "text/plain", "buffer": b"My notes say to keep this local."})
@@ -367,7 +375,7 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(research).to_be_disabled()
     expect(page.locator(".route-result.private")).to_contain_text("Local Ollama")
     expect(send).to_be_visible()
-    assert cloud_calls == ["groq", "openrouter"]
+    assert cloud_calls == public_calls
 
     page.get_by_role("button", name="Remove test-notes.txt", exact=True).click()
     expect(page.get_by_text("test-notes.txt", exact=True)).not_to_be_visible()
@@ -378,7 +386,7 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     send.click()
     expect(page.get_by_text("This thread stayed local after removal.", exact=True)).to_be_visible()
     expect(send).to_be_visible()
-    assert cloud_calls == ["groq", "openrouter"]
+    assert cloud_calls == public_calls
 
     unlock = page.get_by_role("button", name="Unlock Cloud Routing", exact=True)
     expect(unlock).to_be_enabled()
@@ -721,7 +729,9 @@ def check_native_tool_ui(page, expect, root):
     chat = f"{root}/api/threads/*/chat"
 
     def native_stream(route):
-        request = route.request.post_data_json["message"]
+        payload = route.request.post_data_json
+        assert not {"routing_mode", "web_query", "urls", "deep_research"}.intersection(payload)
+        request = payload["message"]
         frames: list[tuple[str, dict[str, object]]] = [
             ("execution_mode", {"mode": "native"}),
             ("status", {"step": "routing", "detail": "Choosing a route"}),
@@ -1220,15 +1230,26 @@ def main():
     async def cloud_attempt(config, messages, temperature, *, pool=None):
         assert pool is not None
         cloud_calls.append(config["provider"])
-        unlocked = "stateless browser fixture" in messages[-1]["content"]
+        prompt = messages[-1]["content"]
+        unlocked = "stateless browser fixture" in prompt
+        follow_up = "public follow-up fixture" in prompt
         if unlocked:
             assert len(messages) == 2
             assert "notes" not in messages[0]["content"]
+        if follow_up:
+            context = json.dumps(messages)
+            assert "The research summary cites" not in context
+            assert "The Example Project published its release notes" not in context
         if config["provider"] == "groq":
             yield f"Partial draft from the first provider.\n\n{FENCE}python temporary.py\nprint('fallback fixture')\n"
             await asyncio.sleep(1.1)
             raise CloudFailure("its rate limit or free quota was reached")
-        yield "This public prompt used the cloud." if unlocked else "The research summary cites the primary fixture [1]."
+        if unlocked:
+            yield "This public prompt used the cloud."
+        elif follow_up:
+            yield "I can help you plan a project."
+        else:
+            yield "The research summary cites the primary fixture [1]."
 
     def search_fixture(query, limit=5):
         return [{"title": "Primary fixture", "url": "https://example.com/release", "content": "Published release notes."}]
