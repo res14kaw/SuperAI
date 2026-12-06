@@ -130,51 +130,51 @@ class DatabaseTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "history.db"
             with closing(Database(path)) as db, closing(open_database(path)) as conn:
-                match = db.create_thread('Café discussion')
-                ignored = db.create_thread('Separate notes')
-                db.add_message(match['id'], 'user', 'The Cobalt quotation is "review-ready".')
-                db.add_message(ignored['id'], 'user', 'Coffee is ready.')
+                match = db.create_thread("Café discussion")
+                ignored = db.create_thread("Separate notes")
+                db.add_message(match["id"], "user", 'The Cobalt quotation is "review-ready".')
+                db.add_message(ignored["id"], "user", "Coffee is ready.")
                 table = conn.execute("SELECT sql FROM sqlite_schema WHERE name='messages_fts'").fetchone()
                 if not table:
-                    self.skipTest('This SQLite library has no FTS5 trigram support.')
-                self.assertIn('USING fts5', table[0])
-                self.assertEqual([row['id'] for row in db.list_threads('AFÉ')], [match['id']])
-                self.assertEqual([row['id'] for row in db.list_threads('"review-ready"')], [match['id']])
-                db.update_thread(match['id'], 'Renamed topic')
-                self.assertEqual(db.list_threads('AFÉ'), [])
-                self.assertTrue(db.delete_thread(match['id']))
-                self.assertEqual(db.list_threads('Cobalt'), [])
+                    self.skipTest("This SQLite library has no FTS5 trigram support.")
+                self.assertIn("USING fts5", table[0])
+                self.assertEqual([row["id"] for row in db.list_threads("AFÉ")], [match["id"]])
+                self.assertEqual([row["id"] for row in db.list_threads('"review-ready"')], [match["id"]])
+                db.update_thread(match["id"], "Renamed topic")
+                self.assertEqual(db.list_threads("AFÉ"), [])
+                self.assertTrue(db.delete_thread(match["id"]))
+                self.assertEqual(db.list_threads("Cobalt"), [])
 
     def test_history_search_falls_back_to_literal_substrings_without_fts(self):
-        with patch('database._fts_available', return_value=False), closing(Database(':memory:')) as db:
-            first = db.create_thread('Plans')
-            second = db.create_thread('Review notes')
-            db.add_message(first['id'], 'user', 'The target is 75% for Café_03.')
-            db.add_message(second['id'], 'user', 'The target is CafeX03.')
-            self.assertEqual([row['id'] for row in db.list_threads('FÉ_03')], [first['id']])
-            self.assertEqual([row['id'] for row in db.list_threads('%')], [first['id']])
+        with patch("database._fts_available", return_value=False), closing(Database(":memory:")) as db:
+            first = db.create_thread("Plans")
+            second = db.create_thread("Review notes")
+            db.add_message(first["id"], "user", "The target is 75% for Café_03.")
+            db.add_message(second["id"], "user", "The target is CafeX03.")
+            self.assertEqual([row["id"] for row in db.list_threads("FÉ_03")], [first["id"]])
+            self.assertEqual([row["id"] for row in db.list_threads("%")], [first["id"]])
 
     def test_startup_scrub_version_skips_rewrites_until_forced(self):
-        secret = 'opaque redaction test value'
-        redact = Mock(side_effect=lambda value: value.replace(secret, '[redacted]'))
+        secret = "opaque redaction test value"
+        redact = Mock(side_effect=lambda value: value.replace(secret, "[redacted]"))
         with TemporaryDirectory() as directory:
-            path = Path(directory) / 'superai.db'
+            path = Path(directory) / "superai.db"
             with closing(Database(path)) as db:
-                thread = db.create_thread('Example')
-                message = db.add_message(thread['id'], 'user', secret)
+                thread = db.create_thread("Example")
+                message = db.add_message(thread["id"], "user", secret)
             with closing(open_database(path)) as conn, conn:
                 conn.execute("DELETE FROM schema_meta WHERE name='sensitive_scrub_version'")
             with closing(Database(path, redact=redact)) as db:
-                self.assertEqual(db.list_messages(thread['id'])[0]['content'], '[redacted]')
+                self.assertEqual(db.list_messages(thread["id"])[0]["content"], "[redacted]")
                 redact.assert_called()
             redact.reset_mock()
             with closing(Database(path, redact=redact)) as db:
                 self.assertFalse(db.scrub_sensitive())
                 redact.assert_not_called()
                 with closing(open_database(path)) as conn, conn:
-                    conn.execute('UPDATE messages SET content=? WHERE id=?', (secret, message['id']))
+                    conn.execute("UPDATE messages SET content=? WHERE id=?", (secret, message["id"]))
                 self.assertTrue(db.scrub_sensitive(force=True))
-                self.assertEqual(db.list_messages(thread['id'])[0]['content'], '[redacted]')
+                self.assertEqual(db.list_messages(thread["id"])[0]["content"], "[redacted]")
 
     def test_file_backed_connections_use_wal_and_allow_reads_during_a_write(self):
         with TemporaryDirectory() as directory:
@@ -293,10 +293,10 @@ class RedactionTests(unittest.TestCase):
 
     def test_explicit_local_file_requests_are_private_without_an_upload(self):
         redactor = SecretRedactor()
-        for prompt in ('Open `./payroll.xlsx`', 'Read the payroll.csv', 'Summarize Records 2025.pdf'):
+        for prompt in ("Open `./payroll.xlsx`", "Read the payroll.csv", "Summarize Records 2025.pdf"):
             with self.subTest(prompt=prompt):
                 self.assertTrue(sensitive_text(prompt, redactor))
-        self.assertFalse(sensitive_text('Review https://example.org/release.pdf', redactor))
+        self.assertFalse(sensitive_text("Review https://example.org/release.pdf", redactor))
 
     def test_secrets_are_scrubbed_across_stream_chunks_and_exception_logs(self):
         vault_value = "outlook test app password phrase"
@@ -775,75 +775,75 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(self.client.post(f"{thread}/chat", json={"message": "Write a report."}))
             try:
                 await asyncio.wait_for(ready.wait(), 3)
-                stopped = await self.client.post('/api/stop')
-                self.assertEqual(stopped.json()['cancelled'], 1)
+                stopped = await self.client.post("/api/stop")
+                self.assertEqual(stopped.json()["cancelled"], 1)
                 await asyncio.wait_for(task, 3)
             finally:
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 
-        first, partial = (await self.client.get(thread)).json()['messages']
-        self.assertEqual(first['role'], 'user')
-        self.assertEqual(partial['content'], 'The first part. ')
-        self.assertTrue(partial['interrupted'])
-        self.assertFalse(partial['cloud_safe'])
+        first, partial = (await self.client.get(thread)).json()["messages"]
+        self.assertEqual(first["role"], "user")
+        self.assertEqual(partial["content"], "The first part. ")
+        self.assertTrue(partial["interrupted"])
+        self.assertFalse(partial["cloud_safe"])
 
         async def resumed_stream(_endpoint, payload):
-            self.assertIn('Continue only the unfinished part', payload['messages'][-1]['content'])
+            self.assertIn("Continue only the unfinished part", payload["messages"][-1]["content"])
             yield {"message": {"content": "Here is the rest."}, "done": True}
 
         url = f"{thread}/messages/{partial['id']}/continue"
-        with patch.object(self.ollama, 'stream', new=resumed_stream), patch.object(
-            self.app.state.connections, 'cloud_providers'
+        with patch.object(self.ollama, "stream", new=resumed_stream), patch.object(
+            self.app.state.connections, "cloud_providers"
         ) as providers:
             completed = await self.client.post(url)
         providers.assert_not_called()
-        self.assertEqual(next(item for event, item in events(completed) if event == 'route')['provider'], 'ollama')
-        original, reply = (await self.client.get(thread)).json()['messages']
-        self.assertEqual(original['id'], first['id'])
-        self.assertEqual(reply['id'], partial['id'])
-        self.assertEqual(reply['content'], 'The first part. Here is the rest.')
-        self.assertFalse(reply['interrupted'])
+        self.assertEqual(next(item for event, item in events(completed) if event == "route")["provider"], "ollama")
+        original, reply = (await self.client.get(thread)).json()["messages"]
+        self.assertEqual(original["id"], first["id"])
+        self.assertEqual(reply["id"], partial["id"])
+        self.assertEqual(reply["content"], "The first part. Here is the rest.")
+        self.assertFalse(reply["interrupted"])
         self.assertEqual((await self.client.post(url)).status_code, 409)
 
     async def test_disconnected_stream_saves_the_delivered_prefix(self):
         thread = await self.make_thread()
-        path = f'{thread}/chat'
+        path = f"{thread}/chat"
         left = b'{"message":"Write a report."}'
         cursor = iter([left])
         sent = []
         disconnected = asyncio.Event()
-        cookie = f'{COOKIE_NAME}={self.client.cookies[COOKIE_NAME]}'.encode('ascii')
+        cookie = f"{COOKIE_NAME}={self.client.cookies[COOKIE_NAME]}".encode("ascii")
 
         async def receive():
             content = next(cursor, None)
             if content is not None:
-                return {'type': 'http.request', 'body': content, 'more_body': False}
+                return {"type": "http.request", "body": content, "more_body": False}
             await disconnected.wait()
-            return {'type': 'http.disconnect'}
+            return {"type": "http.disconnect"}
 
         async def send(frame):
-            body = frame.get('body', b'')
-            if b'event: token' in body:
+            body = frame.get("body", b"")
+            if b"event: token" in body:
                 sent.append(body)
                 disconnected.set()
-                raise OSError('Client connection closed')
+                raise OSError("Client connection closed")
 
         async def partial_stream(_endpoint, _payload):
             yield {"message": {"content": "Visible before disconnect. "}}
             await asyncio.Event().wait()
 
-        scope = {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.4'}, 'http_version': '1.1',
-                 'method': 'POST', 'scheme': 'http', 'path': path, 'raw_path': path.encode(), 'root_path': '',
-                 'query_string': b'', 'client': ('127.0.0.1', 1234), 'server': ('127.0.0.1', 8000),
-                 'headers': [(b'host', b'127.0.0.1:8000'), (b'content-type', b'application/json'), (b'cookie', cookie)]}
-        with patch.object(self.ollama, 'stream', new=partial_stream), suppress(OSError, ClientDisconnect):
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
+                 "method": "POST", "scheme": "http", "path": path, "raw_path": path.encode(), "root_path": "",
+                 "query_string": b"", "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8000),
+                 "headers": [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json"), (b"cookie", cookie)]}
+        with patch.object(self.ollama, "stream", new=partial_stream), suppress(OSError, ClientDisconnect):
             await asyncio.wait_for(self.app(scope, receive, send), 4)
         self.assertTrue(sent)
-        _, reply = (await self.client.get(thread)).json()['messages']
-        self.assertTrue(reply['interrupted'])
-        self.assertEqual(reply['content'], 'Visible before disconnect. ')
+        _, reply = (await self.client.get(thread)).json()["messages"]
+        self.assertTrue(reply["interrupted"])
+        self.assertEqual(reply["content"], "Visible before disconnect. ")
 
     async def test_private_chat_and_pinboard_are_hard_local_even_in_turbo(self):
         hub = self.app.state.connections
@@ -1193,47 +1193,47 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post("/api/workspace/execute", json={"path": path})).status_code, 409)
 
     async def test_workspace_diff_and_undo_reject_stale_edits(self):
-        path = 'change.txt'
-        first = 'Original workbench text\n'
-        second = 'Revised workbench text\n'
-        params = {'path': path}
-        self.assertEqual((await self.client.put('/api/workspace/file', params=params, json={'content': first})).status_code, 200)
-        preview = await self.client.post('/api/workspace/diff', json={'path': path, 'content': second})
-        self.assertIn('+Revised workbench text', preview.json()['diff'])
-        edited = await self.client.put('/api/workspace/file', params=params, json={'content': second, 'expected_content': first})
+        path = "change.txt"
+        first = "Original workbench text\n"
+        second = "Revised workbench text\n"
+        params = {"path": path}
+        self.assertEqual((await self.client.put("/api/workspace/file", params=params, json={"content": first})).status_code, 200)
+        preview = await self.client.post("/api/workspace/diff", json={"path": path, "content": second})
+        self.assertIn("+Revised workbench text", preview.json()["diff"])
+        edited = await self.client.put("/api/workspace/file", params=params, json={"content": second, "expected_content": first})
         self.assertEqual(edited.status_code, 200)
-        saved = (await self.client.get('/api/workspace/diff', params=params)).json()
-        self.assertIn('-Original workbench text', saved['diff'])
-        self.assertIn('+Revised workbench text', saved['diff'])
-        stale_write = await self.client.put('/api/workspace/file', params=params, json={'content': 'Override', 'expected_content': first})
+        saved = (await self.client.get("/api/workspace/diff", params=params)).json()
+        self.assertIn("-Original workbench text", saved["diff"])
+        self.assertIn("+Revised workbench text", saved["diff"])
+        stale_write = await self.client.put("/api/workspace/file", params=params, json={"content": "Override", "expected_content": first})
         self.assertEqual(stale_write.status_code, 409)
-        undo = {'path': path, 'edit_id': saved['edit_id']}
-        restored = await self.client.post('/api/workspace/undo', json=undo)
-        self.assertEqual(restored.json()['content'], first)
-        self.assertEqual((await self.client.post('/api/workspace/undo', json=undo)).status_code, 409)
-        self.assertEqual((await self.client.get('/api/workspace/file', params=params)).json()['content'], first)
+        undo = {"path": path, "edit_id": saved["edit_id"]}
+        restored = await self.client.post("/api/workspace/undo", json=undo)
+        self.assertEqual(restored.json()["content"], first)
+        self.assertEqual((await self.client.post("/api/workspace/undo", json=undo)).status_code, 409)
+        self.assertEqual((await self.client.get("/api/workspace/file", params=params)).json()["content"], first)
 
     async def test_backup_export_and_restore_round_trip(self):
-        title = 'Chat saved in backup'
+        title = "Chat saved in backup"
         await self.make_thread(title)
-        unauthorized = await self.client.get('/api/backup', headers={'Origin': 'https://example.invalid'})
+        unauthorized = await self.client.get("/api/backup", headers={"Origin": "https://example.invalid"})
         self.assertEqual(unauthorized.status_code, 403)
-        backup = await self.client.get('/api/backup')
+        backup = await self.client.get("/api/backup")
         self.assertEqual(backup.status_code, 200)
-        self.assertEqual(backup.headers['content-type'], 'application/zip')
+        self.assertEqual(backup.headers["content-type"], "application/zip")
         with ZipFile(BytesIO(backup.content)) as archive:
-            self.assertIn('superai.db', archive.namelist())
-            self.assertTrue(set(archive.namelist()).issubset({'superai.db', 'connections.enc'}))
-            with closing(sqlite3.connect(':memory:')) as snapshot:
-                snapshot.deserialize(archive.read('superai.db'))
-                self.assertEqual(snapshot.execute('SELECT title FROM threads').fetchone(), (title,))
-        await self.make_thread('After backup')
-        invalid = await self.client.post('/api/backup/restore', content=b'invalid', headers={'Content-Type': 'application/zip'})
+            self.assertIn("superai.db", archive.namelist())
+            self.assertTrue(set(archive.namelist()).issubset({"superai.db", "connections.enc"}))
+            with closing(sqlite3.connect(":memory:")) as snapshot:
+                snapshot.deserialize(archive.read("superai.db"))
+                self.assertEqual(snapshot.execute("SELECT title FROM threads").fetchone(), (title,))
+        await self.make_thread("After backup")
+        invalid = await self.client.post("/api/backup/restore", content=b"invalid", headers={"Content-Type": "application/zip"})
         self.assertEqual(invalid.status_code, 422)
-        self.assertEqual(len((await self.client.get('/api/threads')).json()), 2)
-        restored = await self.client.post('/api/backup/restore', content=backup.content, headers={'Content-Type': 'application/zip'})
+        self.assertEqual(len((await self.client.get("/api/threads")).json()), 2)
+        restored = await self.client.post("/api/backup/restore", content=backup.content, headers={"Content-Type": "application/zip"})
         self.assertEqual(restored.status_code, 200, restored.text)
-        self.assertEqual([entry['title'] for entry in (await self.client.get('/api/threads')).json()], [title])
+        self.assertEqual([entry["title"] for entry in (await self.client.get("/api/threads")).json()], [title])
 
     async def test_external_approval_is_required_even_in_autonomous_mode(self):
         hub = self.app.state.connections

@@ -429,7 +429,7 @@ def _browser_handoff(launch_token):
     destination = json.dumps(f"{APP_URL}/auth?token={launch_token}")
     page = (
         '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
-        '<title>Opening SuperAI</title><script>location.replace(' + destination + ')</script>'
+        '<title>Opening SuperAI</title><script>location.replace(' + destination + ")</script>"
     )
     try:
         with handoff.open("x", encoding="utf-8") as stream:

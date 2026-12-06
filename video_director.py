@@ -71,7 +71,7 @@ def media_cancellation(event: Event) -> Iterator[None]:
 def check_media_cancellation() -> None:
     event = _cancel_event.get()
     if event is not None and event.is_set():
-        raise MediaCancelled()
+        raise MediaCancelled
 
 
 class AudioQualityError(MediaError):
@@ -518,7 +518,7 @@ def audit_video(runtime: Runtime, path: Path, dimensions: tuple[int, int], durat
     if resolution != dimensions:
         raise MediaError("The rendered video did not match the selected resolution.")
     if any(not math.isfinite(value) or abs(value - duration) > 0.14 for value in (actual, video_duration)):
-        raise VideoDurationError()
+        raise VideoDurationError
     if (video_codec, audio_codec) != ("h264", "aac"):
         raise MediaError("The rendered video lacks browser-compatible H.264 and AAC tracks.")
     # This pass decodes both streams and catches errors a container metadata probe cannot see.

@@ -39,7 +39,7 @@ class WindowsAgentTests(unittest.TestCase):
             self.assertEqual(preview["command"][1:], ["/flushdns"])
             preview["command"][1] = "/release"
             with self.assertRaises(WindowsToolError):
-                self.windows.execute(prepared, approved=cast(bool, 1))
+                self.windows.execute(prepared, approved=cast("bool", 1))
             with self.assertRaises(WindowsToolError):
                 self.windows.execute(replace(prepared, needs_approval=False), approved=True)
             run.assert_not_called()

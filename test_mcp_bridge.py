@@ -93,7 +93,7 @@ class MCPBridgeTests(unittest.IsolatedAsyncioTestCase):
         action.preview["fields"][1]["value"] = "changed preview"
         options["query"] = "changed submitted dictionary"
         with patch.object(self.bridge, "_server_call", new=AsyncMock(return_value={"content": [], "untrusted": True})) as dispatch:
-            for approval in (False, cast(bool, 1)):
+            for approval in (False, cast("bool", 1)):
                 with self.assertRaises(MCPError):
                     await self.bridge.execute(action, approved=approval)
             with self.assertRaises(MCPError):

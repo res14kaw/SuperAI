@@ -78,9 +78,9 @@ def _read_settings(path: Path) -> PhoneSettings:
         row = json.loads(path.read_text(encoding="utf-8"))
         host, enabled = row["host"], row["enabled"]
         salt, verifier = bytes.fromhex(row["salt"]), bytes.fromhex(row["verifier"])
-        if (type(enabled) is not bool or not isinstance(host, str) or host and _HOST.fullmatch(host) is None
+        if (type(enabled) is not bool or not isinstance(host, str) or (host and _HOST.fullmatch(host) is None)
                 or len(salt) not in {0, 16} or len(verifier) != 2 * len(salt)
-                or enabled and not (host and verifier)):
+                or (enabled and not (host and verifier))):
             return PhoneSettings()
         return PhoneSettings(enabled, host, salt, verifier)
     except (OSError, ValueError, TypeError, KeyError):
@@ -168,7 +168,7 @@ class Tailscale:
 
     def enable(self, host: str) -> bool:
         public, handlers, root = self._root(host)
-        if public or root is not None and root != {"Proxy": TARGET}:
+        if public or (root is not None and root != {"Proxy": TARGET}):
             raise PhoneAccessError("Tailscale HTTPS already has a public or different root route. Existing routes were preserved.")
         if root is not None:
             return False

@@ -582,7 +582,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             return JSONResponse(PHONE_SESSION_REQUIRED if phone else SESSION_REQUIRED, 403,
                                 headers={"Cache-Control": "no-store"})
         if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
-            if phone and origin != expected_origin or request.headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
+            if (phone and origin != expected_origin) or request.headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
                 return JSONResponse({"detail": "Open the SuperAI app locally to make changes."}, 403)
             size = request.headers.get("content-length")
             path = request.url.path

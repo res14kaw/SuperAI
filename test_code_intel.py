@@ -44,20 +44,20 @@ def status():
 
     def test_fallback_indexes_incomplete_python_typescript_go_and_rust(self):
         self.workspace.write("bad.py", "def unfinished(\n")
-        self.workspace.write("src/index.ts", '''import { serve } from "@fixture/http";
+        self.workspace.write("src/index.ts", """import { serve } from "@fixture/http";
 export class ReportStore { }
 const getReport = async (name) => name;
 app.post('/reports', getReport);
 // class NotADeclaration {}
 const title = "class AlsoNotADeclaration";
-''')
-        self.workspace.write("src/service.go", '''package fixture
+""")
+        self.workspace.write("src/service.go", """package fixture
 import (
     "net/http"
 )
 type Client struct {}
 func (c Client) Run() {}
-''')
+""")
         self.workspace.write("src/lib.rs", "use std::io;\npub struct Job {}\npub fn execute() {}\n")
         pack = SimpleNamespace(has_parser=Mock(return_value=False), get_parser=Mock())
         with patch("code_intel._optional_pack", return_value=pack):

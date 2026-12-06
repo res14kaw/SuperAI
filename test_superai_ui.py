@@ -163,7 +163,7 @@ class BrowserOllama:
             "Browser workspace **fixture**.",
             "<em>Raw markup fixture</em>",
             FENCE + 'html app.html\n<h1>Live app fixture</h1><button id="fixture-action" onclick="this.dataset.clicked=true">Change text</button>\n' + FENCE,
-            FENCE + 'css style.css\nbody { background: rgb(23, 45, 67); }\n' + FENCE,
+            FENCE + "css style.css\nbody { background: rgb(23, 45, 67); }\n" + FENCE,
             FENCE + 'js app.js\nwindow.addEventListener("load", () => { document.getElementById("fixture-action").onclick = function () { this.textContent="Changed"; }; });\n' + FENCE,
         ])
         html_split = answer.index("<button")
@@ -866,7 +866,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     expect(page.get_by_role("button", name="Save to workspace", exact=True)).to_be_disabled()
     expect(page.locator("#artifact-view iframe")).to_have_count(0)
     expect(page.get_by_label("Streaming style.css", exact=True)).to_contain_text("background: rgb(23, 45, 67)")
-    expect(page.locator('#artifact-view iframe')).to_have_attribute('data-preview-state', 'ready')
+    expect(page.locator("#artifact-view iframe")).to_have_attribute("data-preview-state", "ready")
     expect(page.locator(".markdown pre")).to_have_count(0)
     iframe = page.frame_locator("#artifact-view iframe")
     expect(iframe.get_by_role("heading", name="Live app fixture")).to_be_visible()
@@ -877,7 +877,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     page.get_by_role("button", name="Run artifact", exact=True).click()
     dialog.get_by_role("button", name="Run interactive preview").click()
     expect(dialog).not_to_be_visible()
-    expect(page.locator('#artifact-view iframe')).to_have_attribute('data-preview-state', 'ready')
+    expect(page.locator("#artifact-view iframe")).to_have_attribute("data-preview-state", "ready")
     iframe.get_by_role("button", name="Change text").click()
     expect(iframe.get_by_role("button", name="Changed")).to_be_visible()
     page.get_by_role("button", name="Chat options").click()
@@ -1070,7 +1070,7 @@ def main():
         local_port = f":{port}".encode("ascii")
         bootstrap = secrets.token_urlsafe(32)
         # The application accepts a duck-typed local replacement for its Ollama client.
-        fake_ollama_factory = cast(type[Ollama], lambda: BrowserOllama(lambda: application.state.connections))
+        fake_ollama_factory = cast("type[Ollama]", lambda: BrowserOllama(lambda: application.state.connections))
         application = create_app(Path(directory), ollama_factory=fake_ollama_factory,
                                  session_auth=SessionAuth(bootstrap, state_dir=Path(directory)),
                                  system_agents_factory=lambda state_dir, workspace: SystemAgents(state_dir, workspace,

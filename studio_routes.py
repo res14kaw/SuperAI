@@ -256,7 +256,7 @@ def install_studio_routes(application: FastAPI) -> None:
                     raise HTTPException(422, "Check the Studio settings and try again.")
                 files = form.getlist("photo")
                 allowed = {"tiktok": range(1, 6), "nature": range(1), "photo": range(1, 2), "redesign": range(1, 2)}
-                if len(files) not in allowed[spec.kind] or spec.kind == "tiktok" and spec.duration > 20:
+                if len(files) not in allowed[spec.kind] or (spec.kind == "tiktok" and spec.duration > 20):
                     raise HTTPException(422, "Choose the required photos and a 10–20 second duration for TikTok.")
                 config = application.state.db.get_settings()
                 if spec.kind == "redesign" and (not spec.cloud_vision or not spec.script.strip()):

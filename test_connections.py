@@ -270,11 +270,11 @@ class ConnectionsTests(unittest.TestCase):
         self.assertEqual(results["events"][1]["start"], "2027-01-02T09:00:00+00:00")
         with self.assertRaises(ConnectionError):
             self.hub.prepare(caldav["id"], "create_reminder", {"title": "No external writes", "at": args["end"]})
-        xml = b'<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><c:calendar-data>' + ICS + b'</c:calendar-data></d:multistatus>'
+        xml = b'<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><c:calendar-data>' + ICS + b"</c:calendar-data></d:multistatus>"
         with patch("connection_providers.request_http", return_value=ProviderResponse(207, xml)) as request:
             self.assertEqual(self.hub.execute(self.hub.prepare(caldav["id"], "list_events", args)), results)
         self.assertEqual(request.call_args.args[0], "REPORT")
-        self.assertIn(b'20270104T000000Z', request.call_args.kwargs["content"])
+        self.assertIn(b"20270104T000000Z", request.call_args.kwargs["content"])
 
     def test_local_reminders_persist_and_can_be_dismissed(self):
         calendar = self.hub.save("calendar", "Local schedule", {"provider": "local"})
