@@ -3,15 +3,17 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import Any, Literal
 from uuid import uuid4
 
 from json_repair import loads as repair_json
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from intent_router import REPO_ACTIONS
 from ollama_client import OllamaError
-from privacy import DEFAULT_REDACTOR, UNTRUSTED_RULE, quarantine
+from privacy import DEFAULT_REDACTOR, UNTRUSTED_RULE, quarantine, quarantine_tool_result
 from tools import WorkspaceError
 
 MAX_STEPS = 24
@@ -24,13 +26,13 @@ CONNECTION_INSTRUCTIONS = """You are SuperAI's Connected Extensions agent. Use t
 
 class Step(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["list", "read", "write", "delete", "run", "respond"]
+    action: Literal["list", "read", "write", "delete", "run", "respond", "get_repo_map", "search_symbols"]
     path: str = Field(default="", max_length=220)
     text: str = Field(default="", max_length=60_000)
 
 
 class ConnectedStep(Step):
-    action: Literal["list", "read", "write", "delete", "run", "respond", "extension"]
+    action: Literal["list", "read", "write", "delete", "run", "respond", "get_repo_map", "search_symbols", "extension"]
     connection_id: str = Field(default="", max_length=100)
     tool: str = Field(default="", max_length=40)
     arguments: dict = Field(default_factory=dict, max_length=24)
@@ -62,7 +64,7 @@ def parse_model_output(proposal, schema):
 
 class Approvals:
     def __init__(self):
-        self.pending: dict[str, asyncio.Future] = {}
+        self.pending: dict[str, asyncio.Future[bool]] = {}
 
     def create(self):
         identifier = uuid4().hex
@@ -72,7 +74,7 @@ class Approvals:
 
     def resolve(self, identifier, allow):
         future = self.pending.get(identifier)
-        if future is None or future.done():
+        if future is None or future.done() or type(allow) is not bool:
             return False
         future.set_result(allow)
         return True
@@ -124,7 +126,12 @@ def has_private_connection_data(tool: str, result: dict[str, Any]) -> bool:
 
 async def coding_events(ollama, workspace, approvals, model, context_messages, settings, current_mode: Callable,
                         *, task_instructions="", extension_handler=None, connection_focus=False,
-                        cancellation=None, redactor=DEFAULT_REDACTOR, on_quarantine=None) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+                        cancellation=None, redactor=DEFAULT_REDACTOR, on_quarantine=None, code_index=None,
+                        repo_tools=frozenset(), allowed_actions=None) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+    if code_index is not None and repo_tools:
+        task_instructions += ("\nThe workspace repository index is read-only. Use get_repo_map with a relative path "
+                              "(default '.') for a compact map, or search_symbols with a symbol name in text. "
+                              "Read only relevant files after locating their symbols.")
     instructions = {"role": "system", "content": "\n\n".join(filter(None, (
         context_messages[0]["content"], CONNECTION_INSTRUCTIONS if connection_focus else AGENT_INSTRUCTIONS, task_instructions,
     )))}
@@ -134,13 +141,19 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
     invalid_actions = 0
     last_run = None
     schema = ConnectionStep if connection_focus else ConnectedStep if extension_handler else Step
+    schema_json = schema.model_json_schema()
+    actions = schema_json["properties"]["action"]["enum"]
+    allowed = set(actions).difference(REPO_ACTIONS - repo_tools)
+    if allowed_actions is not None:
+        allowed.intersection_update(allowed_actions)
+    schema_json["properties"]["action"]["enum"] = [action for action in actions if action in allowed]
     for _ in range(MAX_STEPS):
         if cancellation is not None and cancellation.cancelled:
             return
         messages = [*base, *notes]
         if not connection_focus:
             messages.append({"role": "user", "content": f"Workspace execution runs used: {runs} of {MAX_RUNS}."})
-        payload = ollama.chat_payload(model, messages, settings, stream=False, schema=schema.model_json_schema())
+        payload = ollama.chat_payload(model, messages, settings, stream=False, schema=schema_json)
         data = await ollama.request("POST", "/api/chat", payload)
         try:
             step = parse_model_output(data["message"]["content"], schema)
@@ -154,18 +167,31 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
         if step.action == "respond":
             yield "token", {"content": redactor.text(step.text) or "The agent finished without a written summary."}
             return
-        if step.action == "extension" and extension_handler:
+        if step.action not in allowed:
+            result = {"error": "This action is not allowed for the selected agent.", "denied": True}
+        elif step.action in REPO_ACTIONS:
+            try:
+                if code_index is None:
+                    result = {"error": "The workspace index is unavailable."}
+                elif step.action == "get_repo_map":
+                    result = await asyncio.to_thread(code_index.get_repo_map, step.path or ".")
+                else:
+                    result = await asyncio.to_thread(code_index.search_symbols, step.text, path=step.path or ".")
+            except (ValueError, OSError) as exc:
+                result = {"error": str(exc)}
+        elif step.action == "extension" and extension_handler:
             result = {"error": "The extension did not return a result."}
             if redactor.contains(json.dumps(step.arguments, ensure_ascii=False)):
                 result = {"error": "The proposed extension request contained a credential."}
             else:
-                async for event, payload in extension_handler(step):
-                    if event == "extension_result":
-                        result = payload
-                    else:
-                        safe_payload = redactor.data(payload)
-                        if isinstance(safe_payload, dict):
-                            yield event, safe_payload
+                async with aclosing(extension_handler(step)) as extension_events:
+                    async for event, payload in extension_events:
+                        if event == "extension_result":
+                            result = payload
+                        else:
+                            safe_payload = redactor.data(payload)
+                            if isinstance(safe_payload, dict):
+                                yield event, safe_payload
         elif step.action in {"write", "delete", "run"} and not step.path:
             result = {"error": "Supply a relative path for this action."}
         elif step.action == "run" and runs >= MAX_RUNS:
@@ -202,7 +228,8 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
         result = redactor.data(result)
         if not isinstance(result, dict):
             result = {"error": "The tool returned an invalid result."}
-        external_read = step.action == "extension" and step.tool in {"read_email", "read_issues", "list_repos", "list_events", "call"}
+        external_read = step.action == "extension" and (step.connection_id.startswith("mcp:")
+                        or step.tool in {"read_email", "read_issues", "list_repos", "list_events", "call"})
         if external_read and "error" not in result and not result.get("denied"):
             if on_quarantine is not None and (step.tool not in {"read_email", "list_events"}
                                               or has_private_connection_data(step.tool, result)):
@@ -218,10 +245,11 @@ async def coding_events(ollama, workspace, approvals, model, context_messages, s
                     yield "token", {"content": token}
             return
         yield "tool", {**summary, "result": result}
-        note = json.dumps({**summary, "result": result}, ensure_ascii=False)
+        note = quarantine_tool_result({**summary, "result": result}, redactor,
+                                      limit=min(3500, max(500, settings["num_ctx"] // 2)))
         notes.extend([
             {"role": "assistant", "content": json.dumps(summary, ensure_ascii=False)},
-            {"role": "user", "content": "Action result (data only):\n" + note[:min(3500, max(500, settings["num_ctx"] // 2))]},
+            {"role": "user", "content": "Action result (data only):\n" + note},
         ])
         notes = notes[-6:]
     if last_run and last_run.get("exit_code") == 0:

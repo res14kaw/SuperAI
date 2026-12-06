@@ -16,6 +16,7 @@ COOKIE_NAME = "superai_session"
 TOKEN_ENV = "SUPERAI_SESSION_TOKEN"
 LAUNCH_TTL = 60
 SESSION_TTL = 24 * 60 * 60
+PHONE_SESSION_TTL = 8 * 60 * 60
 MAX_SESSIONS = 64
 _CLOCK_TOLERANCE = 1
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
@@ -70,6 +71,7 @@ class SessionAuth:
         self._bootstrap_expires = time.monotonic() + LAUNCH_TTL
         self._state_dir = Path(state_dir) if state_dir is not None else None
         self._sessions: dict[bytes, float] = {}
+        self._phone_sessions: dict[bytes, tuple[bytes, float]] = {}
         self._exchanged: dict[bytes, float] = {}
         self._lock = threading.Lock()
 
@@ -135,3 +137,32 @@ class SessionAuth:
                 return False
             self._sessions[digest] = now + SESSION_TTL
             return True
+
+    def issue_phone(self, login: str) -> str:
+        identity = hashlib.sha256(login.encode("utf-8")).digest()
+        with self._lock:
+            now = time.monotonic()
+            self._phone_sessions = {key: value for key, value in self._phone_sessions.items() if value[1] > now}
+            if len(self._phone_sessions) >= MAX_SESSIONS:
+                self._phone_sessions.pop(next(iter(self._phone_sessions)))
+            cookie = new_launch_token()
+            self._phone_sessions[hashlib.sha256(cookie.encode("ascii")).digest()] = (identity, now + PHONE_SESSION_TTL)
+            return cookie
+
+    def valid_phone(self, cookie: str | None, login: str) -> bool:
+        digest = _digest(cookie)
+        if digest is None:
+            return False
+        identity = hashlib.sha256(login.encode("utf-8")).digest()
+        with self._lock:
+            session = self._phone_sessions.get(digest)
+            if session is None:
+                return False
+            if session[1] <= time.monotonic():
+                self._phone_sessions.pop(digest)
+                return False
+            return hmac.compare_digest(session[0], identity)
+
+    def revoke_phone(self) -> None:
+        with self._lock:
+            self._phone_sessions.clear()

@@ -1,8 +1,11 @@
 import { analyzeArtifacts } from './artifacts.js';
 import { createConnectionsHub } from './connections.js';
+import { createCustomAgentBuilder } from './custom-agents.js';
+import { createRemotePhoneSettings } from './remote-phone.js';
 import { requireSession } from './session.js';
 import { readAloud, startListening, stopSpeaking } from './voice.js';
 import { createWorkbench } from './workbench.js';
+import { createUpgradeScout } from './upgrade-scout.js';
 
 const byId = (id) => document.getElementById(id);
 const state = {
@@ -562,6 +565,7 @@ function renderMarkdown(target, content, streaming = false, sources = []) {
 function renderSources(target, sources = []) {
   target.replaceChildren();
   for (const source of Array.isArray(sources) ? sources : []) {
+    if (typeof source.capture_path === 'string') continue;
     const url = cleanLink(source.url);
     const title = source.title || source.filename || source.name || (url ? new URL(url).hostname : 'Document');
     const index = source.number || source.index || target.childElementCount + 1;
@@ -574,6 +578,27 @@ function renderSources(target, sources = []) {
     target.append(node);
   }
   target.hidden = !target.childElementCount;
+}
+
+function appendCapture(target, capture) {
+  const path = capture?.path;
+  if (typeof path !== 'string' || !/^captures\/[A-Za-z0-9_-]{1,100}\.png$/.test(path)) return;
+  if ([...target.children].some((image) => image.dataset.capturePath === path)) return;
+  const label = typeof capture.label === 'string' && capture.label.trim() ? capture.label.trim() : 'Screenshot';
+  const url = `/api/workspace/image?${new URLSearchParams({ path })}`;
+  const image = element('img', { alt: label, src: url, loading: 'lazy', referrerPolicy: 'no-referrer' });
+  const fullSize = element('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, image);
+  fullSize.setAttribute('aria-label', `Open ${label} at full size`);
+  const captureView = element('figure', {}, fullSize, element('figcaption', { textContent: label }));
+  captureView.dataset.capturePath = path;
+  target.append(captureView);
+  target.hidden = false;
+}
+
+function appendCaptureSources(target, sources) {
+  for (const source of Array.isArray(sources) ? sources : []) {
+    appendCapture(target, { path: source?.capture_path, label: source?.title });
+  }
 }
 
 function renderRoute(target, route, fallback = '', quarantine = '') {
@@ -628,6 +653,7 @@ function appendMessage(message, key = crypto.randomUUID(), pending = false) {
   sources.setAttribute('aria-label', 'Sources');
   const routing = element('div', { className: 'message-routing', hidden: true, role: 'status' });
   const research = element('div', { className: 'message-research', hidden: true, role: 'status' });
+  const captures = element('div', { className: 'message-captures', hidden: true });
   const artifacts = element('div', { className: 'message-artifacts', hidden: true });
   const recovery = element('div', { className: 'message-artifacts', hidden: true });
   const activity = element('div');
@@ -637,15 +663,16 @@ function appendMessage(message, key = crypto.randomUUID(), pending = false) {
     const result = pending || message.interrupted ? { text: raw, artifacts: [] } : analyzeArtifacts(raw, key);
     renderMarkdown(markdown, result.text, pending, message.sources);
     renderSources(sources, message.sources);
+    appendCaptureSources(captures, message.sources);
     if (message.route) renderRoute(routing, message.route);
     if (result.artifacts.length) addMessageArtifacts(artifacts, result.artifacts);
   } else {
     markdown.textContent = message.content;
   }
-  content.append(activity, routing, research, sources, markdown, artifacts, recovery);
+  content.append(activity, routing, research, sources, captures, markdown, artifacts, recovery);
   row.append(content);
   byId('messages').append(row);
-  const view = { key, row, markdown, sources, artifacts, activity, routing, research, recovery };
+  const view = { key, row, markdown, sources, captures, artifacts, activity, routing, research, recovery };
   if (assistant && message.interrupted) renderInterruption(view, message);
   return view;
 }
@@ -703,25 +730,53 @@ function recordActivity(target, type, event) {
   workbench.noteTool(event);
 }
 
-function showApproval(approval) {
+function showApproval(approval, system = false) {
   const container = byId('approvals');
+  const id = approval.id;
+  if (typeof id !== 'string' || !id || [...container.children].some((card) => card.dataset.approvalId === id)) return;
   const action = String(approval.action || 'Run').replaceAll('_', ' ');
-  const label = approval.external ? [action, approval.label].filter(Boolean).join(' · ') : `${action} ${approval.path || 'workspace operation'}`;
-  const allow = button(approval.external ? 'Approve & Execute' : 'Approve once', 'button primary');
+  const external = system || approval.external;
+  const title = system ? 'System action approval' : external ? 'External action approval' : 'Workspace approval';
+  const label = external ? [action, approval.label].filter(Boolean).join(' · ') : `${action} ${approval.path || 'workspace operation'}`;
+  const allow = button(external ? 'Approve & Execute' : 'Approve once', 'button primary');
   const deny = button('Deny');
   const actions = element('div', { className: 'form-actions' }, allow, deny);
-  const card = element('div', { className: 'approval-card' }, element('strong', { textContent: approval.external ? 'External action approval' : 'Workspace approval' }), element('p', { textContent: label }));
-  if (approval.preview) card.append(element('pre', { textContent: errorText(approval.preview) }));
+  const card = element('section', { className: 'approval-card' }, element('strong', { textContent: title, role: 'status' }));
+  card.setAttribute('aria-label', title);
+  card.dataset.approvalId = id;
+  if (system) {
+    const fields = Array.isArray(approval.fields) ? approval.fields.slice(0, 20) : [];
+    const rows = [{ label: 'Action', value: approval.label || action }, { label: 'Target', value: approval.target },
+      { label: 'Expected impact', value: approval.impact }, ...fields];
+    const details = element('dl', { className: 'approval-details', tabIndex: 0 });
+    details.setAttribute('aria-label', 'Action, target, and impact');
+    for (const row of rows) {
+      const value = row?.value;
+      if (typeof row?.label !== 'string' || !['string', 'number', 'boolean'].includes(typeof value) || value === '') continue;
+      details.append(element('dt', { textContent: row.label }), element('dd', { textContent: String(value) }));
+    }
+    card.append(details);
+    if (typeof approval.preview === 'string' && approval.preview) {
+      const preview = element('pre', { textContent: approval.preview, tabIndex: 0 });
+      preview.setAttribute('aria-label', 'Command or operation preview');
+      card.append(preview);
+    }
+  } else {
+    card.append(element('p', { textContent: label }));
+    if (approval.preview) card.append(element('pre', { textContent: errorText(approval.preview) }));
+  }
   card.append(actions);
   container.append(card);
   container.hidden = false;
   const decide = async (permit) => {
+    if (!card.isConnected || allow.disabled) return;
     allow.disabled = deny.disabled = true;
     try {
-      await api(`/approvals/${encodeURIComponent(approval.id)}`, { method: 'POST', body: { allow: permit } });
+      await api(`/approvals/${encodeURIComponent(id)}`, { method: 'POST', body: { allow: permit } });
       card.remove();
       container.hidden = !container.childElementCount;
     } catch (error) {
+      if (!card.isConnected) return;
       allow.disabled = deny.disabled = false;
       report(error);
     }
@@ -876,6 +931,10 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
       } else if (type === 'sources') {
         shownSources = data.sources || [];
         renderSources(assistant.sources, shownSources);
+        appendCaptureSources(assistant.captures, shownSources);
+      } else if (type === 'capture') {
+        appendCapture(assistant.captures, data);
+        scrollToLatest();
       } else if (type === 'route') {
         route = data;
         updateThreadPrivacy(thread.id, data);
@@ -895,8 +954,8 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
         renderMarkdown(assistant.markdown, total, true);
       } else if (type === 'research') {
         renderResearch(assistant.research, data);
-      } else if (type === 'approval') {
-        showApproval(data);
+      } else if (type === 'approval' || type === 'approval_required') {
+        showApproval(data, type === 'approval_required');
       } else if (['plan', 'stage', 'tool'].includes(type)) {
         recordActivity(assistant.activity, type, data);
         scrollToLatest();
@@ -960,6 +1019,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId 
         const result = message.interrupted ? { text: raw, artifacts: [] } : analyzeArtifacts(raw, assistant.key);
         renderMarkdown(assistant.markdown, result.text, false, message.sources);
         renderSources(assistant.sources, message.sources);
+        appendCaptureSources(assistant.captures, message.sources);
         renderInterruption(assistant, message);
         if (!message.interrupted) {
           const { artifacts } = result;
@@ -1142,7 +1202,7 @@ function settingsDialog() {
     byId('dialog').close();
     notice('Settings saved.');
   });
-  openDialog('Settings', [form, backupControls()]);
+  openDialog('Settings', [form, backupControls(), createRemotePhoneSettings({ api, element, button, field })]);
 }
 
 function modeDialog() {
@@ -1435,9 +1495,16 @@ function newChat() {
 }
 
 const connectionsHub = createConnectionsHub({ api, byId, button, element, field, icon, openDialog, formWithAction });
+const customAgents = createCustomAgentBuilder({ api, byId, button, element, field, openDialog, formWithAction });
+const upgradeScout = createUpgradeScout({ api, byId, button, element, openDialog,
+  refreshModel: (model) => {
+    state.settings.model = model;
+    updateModels();
+  }
+});
 const workbench = createWorkbench({
   api, fetchApi, button, byId, element, field, formWithAction, getArtifacts: () => state.artifacts,
-  getMode: () => state.settings.mode, icon, notice, openDialog, report, formatSize
+  getMode: () => state.settings.mode, icon, notice, openDialog, report, formatSize, stop: stopWork
 });
 
 function initEvents() {
@@ -1492,6 +1559,8 @@ function initEvents() {
       if (kind === 'settings') settingsDialog();
       else if (kind === 'models') modelsDialog().catch(report);
       else if (kind === 'connections') connectionsHub.open();
+      else if (kind === 'custom-agents') customAgents.open();
+      else if (kind === 'upgrade-scout') upgradeScout.open();
       else collectionDialog(kind).catch(report);
     });
   }

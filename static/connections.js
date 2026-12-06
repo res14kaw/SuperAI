@@ -5,7 +5,9 @@ const groups = [
   ['calendar', 'Calendar & reminders', 'calendar', ['calendar']],
   ['messaging', 'Messaging webhooks', 'chat', ['discord', 'slack', 'telegram']],
   ['cloud', 'AI Cloud Compute & Free GPUs', 'cloud', ['cloud']],
-  ['custom', 'Custom API', 'connections', ['custom']]
+  ['mcp', 'MCP Servers', 'connections', []],
+  ['custom', 'Custom API', 'connections', ['custom']],
+  ['system', 'System Agents', 'shield', []]
 ];
 const kindNames = { email: 'Email', github: 'GitHub', calendar: 'Calendar', discord: 'Discord', slack: 'Slack', telegram: 'Telegram Bot', custom: 'Custom REST API', cloud: 'Cloud inference' };
 const emailProviders = { gmail: 'Gmail', outlook: 'Outlook / Hotmail', yahoo: 'Yahoo', custom: 'Custom IMAP / SMTP' };
@@ -20,6 +22,10 @@ const cloudProviders = {
   cloudflare: 'Cloudflare Workers AI', custom: 'Custom OpenAI-Compatible Endpoint'
 };
 const discoverableProviders = new Set(['groq', 'gemini', 'openrouter']);
+const providerKeyPages = {
+  gemini: 'https://aistudio.google.com/app/apikey',
+  openrouter: 'https://openrouter.ai/settings/keys',
+};
 
 function route(id) {
   return `/connections/${encodeURIComponent(id)}`;
@@ -35,6 +41,7 @@ export function createConnectionsHub(deps) {
   let revision = 0;
   let viewRequest = 0;
   const modelCatalogs = new Map();
+  const systemUpdates = new Map();
 
   function updateBadge() {
     const count = connections.filter((connection) => connection.enabled).length;
@@ -66,6 +73,122 @@ export function createConnectionsHub(deps) {
         error.textContent = failure.message;
       }
     };
+  }
+
+  function systemAgentEntry(agent) {
+    const toggle = element('input', { type: 'checkbox' });
+    toggle.setAttribute('aria-label', `Enable ${agent.label}`);
+    const description = element('p', { className: 'dialog-note', id: `system-agent-${crypto.randomUUID()}`, textContent: agent.description });
+    toggle.setAttribute('aria-describedby', description.id);
+    const status = element('span', { className: 'hub-status', role: 'status' });
+    const update = (state) => {
+      toggle.checked = state.enabled === true;
+      toggle.disabled = state.available !== true;
+      status.textContent = state.available ? (state.enabled ? 'Enabled' : 'Disabled') : 'Unavailable';
+      status.classList.toggle('connected', state.available === true && state.enabled === true);
+    };
+    update(agent);
+    const error = element('div', { className: 'dialog-error', role: 'alert' });
+    toggle.addEventListener('change', handleUpdate(error, async () => {
+      const enabled = toggle.checked;
+      toggle.disabled = true;
+      const saving = api(`/system-agents/${encodeURIComponent(agent.id)}`, { method: 'PATCH', body: { enabled } });
+      systemUpdates.set(agent.id, saving);
+      try {
+        const saved = await saving;
+        Object.assign(agent, saved);
+      } finally {
+        systemUpdates.delete(agent.id);
+        update(agent);
+      }
+    }));
+    return element('li', { className: 'hub-entry' },
+      element('div', { className: 'hub-entry-text' }, element('strong', { textContent: agent.label }), status),
+      description, element('label', { className: 'hub-toggle' }, toggle, 'Enabled'), error);
+  }
+
+  async function loadSystemAgents(target) {
+    const status = element('p', { className: 'dialog-note', role: 'status', textContent: 'Loading system agents…' });
+    target.replaceChildren(status);
+    try {
+      await Promise.allSettled(systemUpdates.values());
+      if (!target.isConnected || !isOpen()) return;
+      const agents = await api('/system-agents');
+      if (!target.isConnected || !isOpen()) return;
+      if (!Array.isArray(agents)) throw new Error('Unable to read the system agent list.');
+      if (agents.length) target.replaceChildren(element('ul', { className: 'hub-entries' }, ...agents.map(systemAgentEntry)));
+      else status.textContent = 'No system agents are available.';
+    } catch (error) {
+      status.className = 'dialog-error';
+      status.setAttribute('role', 'alert');
+      status.textContent = error.message;
+      const retry = button('Retry');
+      retry.addEventListener('click', () => loadSystemAgents(target));
+      target.append(retry);
+    }
+  }
+
+  function mcpEntry(server) {
+    const statusNames = { lazy: 'Starts on demand', ready: 'Ready', offline: 'Offline', unavailable: 'Unavailable' };
+    const badge = element('span', { className: 'hub-status', role: 'status' });
+    const reason = element('p', { className: 'dialog-note' });
+    const discovered = element('div');
+    const error = element('p', { className: 'dialog-error', role: 'alert' });
+    const discover = button('Discover tools');
+    let current = server;
+    const update = (state) => {
+      current = state;
+      badge.textContent = state.enabled ? statusNames[state.status] || statusNames.unavailable : 'Disabled';
+      badge.classList.toggle('connected', state.enabled && state.status === 'ready');
+      reason.textContent = typeof state.reason === 'string' ? state.reason : '';
+      reason.hidden = !reason.textContent;
+      const tools = Array.isArray(state.tools) ? state.tools.filter((tool) => typeof tool?.name === 'string') : [];
+      const entries = tools.slice(0, 100).map(({ name, description }) => element('li', {}, element('strong', { textContent: name }),
+        ...(description ? [element('p', { textContent: description })] : [])));
+      discovered.replaceChildren(...(entries.length ? [element('details', { className: 'mcp-tool-list' },
+        element('summary', { textContent: `${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}` }), element('ul', {}, ...entries))] : []));
+    };
+    update(server);
+    discover.disabled = !server.enabled || !server.available;
+    discover.setAttribute('aria-label', `Discover tools from ${server.label}`);
+    discover.addEventListener('click', handleUpdate(error, async () => {
+      discover.disabled = true;
+      discover.textContent = 'Discovering…';
+      try {
+        const result = await api(`/mcp/servers/${encodeURIComponent(server.id)}/discover`, { method: 'POST' });
+        const next = typeof result.server === 'object' ? result.server : server;
+        update({ ...next, status: result.status, tools: result.tools });
+      } finally {
+        discover.disabled = !current.enabled || !current.available;
+        discover.textContent = 'Discover tools';
+      }
+    }));
+    const packageName = [server.package, server.version].filter(Boolean).join(' · ');
+    const transport = server.transport === 'local' ? 'Workspace built-in' : server.external ? 'External MCP package' : 'Local MCP package';
+    return element('li', { className: 'hub-entry' },
+      element('div', { className: 'hub-entry-text' }, element('strong', { textContent: server.label }), badge),
+      element('small', { textContent: [transport, packageName].filter(Boolean).join(' · ') }),
+      reason, discovered, element('div', { className: 'form-actions' }, discover), error);
+  }
+
+  async function loadMcpServers(target) {
+    const status = element('p', { className: 'dialog-note', role: 'status', textContent: 'Loading MCP servers…' });
+    target.replaceChildren(status);
+    try {
+      const response = await api('/mcp/servers');
+      if (!target.isConnected || !isOpen()) return;
+      const servers = Array.isArray(response) ? response : response?.servers;
+      if (!Array.isArray(servers)) throw new Error('Unable to read the MCP server list.');
+      if (servers.length) target.replaceChildren(element('ul', { className: 'hub-entries' }, ...servers.map(mcpEntry)));
+      else status.textContent = 'No MCP servers are configured.';
+    } catch (error) {
+      status.className = 'dialog-error';
+      status.setAttribute('role', 'alert');
+      status.textContent = error.message;
+      const retry = button('Retry');
+      retry.addEventListener('click', () => loadMcpServers(target));
+      target.append(retry);
+    }
   }
 
   function labelFor(connection) {
@@ -311,6 +434,11 @@ export function createConnectionsHub(deps) {
         renderModelPicker();
         dynamic.replaceChildren(
           ...(info.note ? [element('p', { className: 'dialog-note', textContent: info.note })] : []),
+          ...(providerKeyPages[currentProvider] ? [element('a', {
+            href: providerKeyPages[currentProvider], target: '_blank', rel: 'noopener noreferrer',
+            className: 'button secondary', textContent: 'Get Free Key ↗',
+            title: `Get a free key for ${cloudProviders[currentProvider] || currentProvider}`,
+          })] : []),
           secret('api_key', 'Cloud API key'),
           ...(currentProvider === 'cloudflare' ? [input('account_id', 'Cloudflare account ID', { type: 'text', required: true, value: sameProvider ? stored.account_id : '' })] : []),
           ...(currentProvider === 'custom' ? [input('endpoint', 'OpenAI-compatible base URL', { type: 'password', required: !sameProvider || !editing?.endpoint_hint, autocomplete: 'new-password', placeholder: sameProvider ? editing?.endpoint_hint : 'https://api.example.com/v1' }, sameProvider && editing?.endpoint_hint ? 'Leave blank to keep the saved endpoint.' : undefined)] : []),
@@ -375,10 +503,24 @@ export function createConnectionsHub(deps) {
       });
       navigation.append(item);
     }
+    const body = element('section', { className: 'hub-body' }, element('h3', { textContent: label }));
+    if (groupId === 'mcp') {
+      const servers = element('div');
+      body.append(element('p', { className: 'dialog-note', textContent: 'Workspace tools are built in. Other packages are prepared on demand.' }), servers);
+      openDialog(HUB_TITLE, [element('div', { className: 'hub-layout' }, navigation, body)], 'hub-dialog');
+      loadMcpServers(servers);
+      return;
+    }
+    if (groupId === 'system') {
+      const agents = element('div');
+      body.append(element('p', { className: 'dialog-note', textContent: 'Enable each agent separately for Agent Mode in chat. System changes and form actions require one-time approval.' }), agents);
+      openDialog(HUB_TITLE, [element('div', { className: 'hub-layout' }, navigation, body)], 'hub-dialog');
+      loadSystemAgents(agents);
+      return;
+    }
     const entries = connections.filter((connection) => kinds.includes(connection.kind));
     if (groupId === 'cloud') entries.sort((left, right) => (left.config.priority ?? 10) - (right.config.priority ?? 10));
     const list = element('ul', { className: 'hub-entries' }, ...entries.map(renderEntry));
-    const body = element('section', { className: 'hub-body' }, element('h3', { textContent: label }));
     if (message) body.append(element('p', { className: 'hub-feedback', textContent: message, role: 'status' }));
     if (list.childElementCount) body.append(list);
     body.append(element('h4', { textContent: editing ? `Edit ${labelFor(editing)}` : 'Add connection' }), renderForm(kinds));

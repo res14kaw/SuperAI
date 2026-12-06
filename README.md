@@ -4,9 +4,13 @@ SuperAI is a Windows 11 workstation with local Ollama and optional cloud compute
 
 ## Launch
 
+The unified Windows installation lives at `C:\SuperAI`. Open **SuperAI** from its Desktop shortcut. The launcher opens the authenticated Edge app window and uses the existing local Ollama service.
+
 Double-click the **SuperAI** desktop shortcut or `start_superai.bat`. The first run creates `.venv`, installs the pinned Python dependencies, and creates the shortcut. It opens the app and continues setup in the launcher window. When needed, it installs Ollama via Winget, starts its server, pulls `qwen2.5-coder:7b` if the local model library is empty, and installs an offline English dictation model. These downloads require internet access. The default coding model is about 4.7 GB. **Models** shows installation progress, installed models, and a form for downloading additional models. If the registry connection drops, setup can save the model in smaller ranges and resume them the next time SuperAI starts.
 
 Run `start_superai.bat --no-browser` to start the services without opening a window. If you have already installed the Python dependencies and want to start only the local UI, use `start_superai.bat --ui-only`. Double-click `repair_superai.bat` to repair the environment and start the app. The repair keeps the existing conversation database, workspace, and connection vault. Check `server.log` and `ollama.log` under `%LOCALAPPDATA%\SuperAI` if a service fails to open.
+
+Press **Ctrl+Shift+Space** to bring SuperAI forward from another Windows app. The desktop shortcut also carries that hotkey. Use `start_superai.bat --alt-space` to enable **Alt+Space** as a second shortcut, or `--no-alt-space` to disable it.
 
 Open this folder in Visual Studio Code and press **F5** with the **SuperAI Desktop** configuration to debug the local backend and open an authenticated app window. The launcher creates a fresh one-time credential and uses the loopback port. If an unrelated program owns port 8000, startup reports the conflict.
 
@@ -23,6 +27,26 @@ The launcher uses a one-time authorization link to open an authenticated desktop
 - In **Safe Mode**, the agent requests approval for writes and execution. **Autonomous Mode** lets it edit and run scripts inside the workspace. Agent-requested file deletion still asks for approval. A Windows AppContainer and Job Object limit tool filesystem access, networking, memory, process count, output, and execution time. Python scripts use an isolated standard-library runtime.
 - Press **STOP** or **Esc** to cancel live inference, stop the agent loop, and terminate a running sandbox process tree. A job has a 30-second ceiling. A connected service can finish an operation it already received before STOP.
 - Use the microphone to record and transcribe offline with the bundled setup for English. Stop recording to insert the text into your draft. Speech playback uses an installed Windows or browser-local voice.
+
+## Code intelligence and selection editing
+
+With **Agent** enabled, ask for a repo map or a named symbol in a project under the workspace. The index uses Python AST parsing, available local Tree-sitter grammars, and lightweight language patterns. Results include function, class, import, and route locations where the language supports them.
+
+Highlight text in the Workbench and click **Edit Selection with SuperAI**. Describe the change, then review the local Ollama rewrite and diff. **Accept** replaces the reviewed selection. Saved files are checked for intervening changes, and draft edits stay in the editor until saved.
+
+## Custom agents and MCP tools
+
+Choose **+ Create Custom Agent** to add a local persona, trigger keywords, and allowed tools. There are three starter profiles for code review, executive writing, and troubleshooting. A matching profile guides the chat reply. Turn on **Agent** to let it use its allowed tools.
+
+Open **Connections & Extensions → MCP Servers** for Context7, Chrome DevTools, Sequential Thinking, and the workspace filesystem and Git tools. External packages use pinned versions and are discovered without launching a package during SuperAI startup. Context7 sends the reviewed public query only after approval. Chrome DevTools inspects an isolated workspace HTML preview. Workspace filesystem and Git tools support read-only lookups.
+
+**OSINT & Defensive Audit** handles local domain summaries, one approved public DNS or registration lookup, a provided profile link's format, workspace EXIF and file hashes, Python code hygiene, and unpinned dependencies. It reports remediation and keeps private workspace data local.
+
+**Connections & Extensions → AI Cloud Compute** includes free-key links alongside Google AI Studio and OpenRouter. Existing usable legacy Open WebUI keys are imported into the encrypted vault, where you can confirm free-tier eligibility and enable each connection. **Llama 3.2 3B** is the default local model and the first smaller fallback when a larger selection will not fit.
+
+In **Workbench**, use the headless Aider control to prepare edits for explicitly selected workspace files. Review the diffs before applying. **AI Upgrade Scout** compares public offerings and can apply supported local preset changes with a backup and validation.
+
+In **Settings → Remote Phone Access**, set a PIN or password and enable private Tailscale Serve after this PC has joined your tailnet. The app shows the private address and QR code. Phone sign-in uses a separate secure session, and laptop launch remains automatic.
 
 ## Local data and limits
 
@@ -47,6 +71,18 @@ Sending email, pushing code and opening a pull request, posting a notification, 
 Slack incoming webhooks and custom write endpoints that lack a read-only test can be saved as **Untested**. A successful approved request changes the connection status to **Connected**.
 
 Connection secrets are encrypted in `%LOCALAPPDATA%\SuperAI\connections.enc`. Windows DPAPI protects the Fernet key in `.superai_secret.key` for the current Windows user on this laptop. Connection details shown by the app omit passwords and tokens. An expired access token can be replaced in the hub. Microsoft documents the Outlook authentication requirement. [Outlook IMAP settings](https://support.microsoft.com/en-us/outlook/settings-for-imap4-access-to-microsoft-personal-email-accounts)
+
+## System and browser agents
+
+Open **Connections & Extensions → System Agents** and enable the tools you want to use. Then turn on **Agent** in the chat composer and name the task.
+
+- **Wi-Fi & Network Doctor** inspects adapters and checks gateway and DNS latency. It can prepare a DNS flush, a Winsock reset, a DHCP release and renew, or a Wi-Fi adapter restart.
+- **PC Health & Troubleshooting** reports CPU and memory usage, system disk space, startup entries, and critical Windows events. It can prepare an application close, targeted temp-file cleanup, or a Windows integrity check or repair.
+- **File & Downloads Organizer** previews sorting and byte-identical duplicates in Desktop and Downloads. Review the exact source and destination before approving moves. An organizer receipt can prepare a reversal during the session.
+- **Chrome Browser Agent** opens a visible dedicated window using `%LOCALAPPDATA%\SuperAI\browser_profile`. Include the full page URL in your request. The agent supports static pages, structured extraction, tab screenshots, and standard text forms on the current HTTPS origin. For a supported sign-in form, type the password in the dedicated window, then ask SuperAI to prepare the form submission for review. Script-driven pages and cross-origin forms require a regular browser.
+- **Screen Troubleshooter** gives you three seconds to switch to the window you want to capture. Screenshots are stored in the workspace. Image analysis uses an installed local vision model such as **Moondream 1.8B** in Model Manager.
+
+Windows repairs, file moves and cleanup, form fills, and submissions require a fresh **Approve & Execute** click in Safe and Autonomous modes. The card lists the command, destination or fields, and expected effect. Approvals expire after three minutes. Windows may require administrator access for maintenance commands. Offline Vault keeps the browser agent offline. Tool results are processed by local Ollama.
 
 ## Cloud compute and the privacy firewall
 
@@ -78,6 +114,5 @@ The default suites run without internet or downloaded Ollama models. They exerci
 The optional browser audit uses Microsoft Edge already installed on Windows. It starts SuperAI with temporary local data and fixture responses for Ollama and external providers.
 
 ```bat
-.venv\Scripts\python.exe -m pip install playwright
 .venv\Scripts\python.exe test_superai_ui.py
 ```

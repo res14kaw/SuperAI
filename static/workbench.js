@@ -25,7 +25,7 @@ function outputFor(result) {
 }
 
 export function createWorkbench(deps) {
-  const { api, fetchApi, button, byId, element, field, formWithAction, getArtifacts, getMode, icon, notice, openDialog, report, formatSize } = deps;
+  const { api, fetchApi, button, byId, element, field, formWithAction, getArtifacts, getMode, icon, notice, openDialog, report, formatSize, stop } = deps;
   let open = false;
   let selected = '';
   let tab = 'preview';
@@ -35,6 +35,7 @@ export function createWorkbench(deps) {
   let pendingFiles;
   let fileError = '';
   let busy = false;
+  let aiderBusy = false;
   let saving = false;
   let terminal = '';
   let currentFile = null;
@@ -129,6 +130,7 @@ export function createWorkbench(deps) {
     followStreaming = false;
     ++lastFileRequest;
     drafts.clear();
+    byId('workbench-aider').replaceChildren();
     setOpen(false);
   }
 
@@ -137,11 +139,129 @@ export function createWorkbench(deps) {
     editor.setAttribute('aria-label', `Edit ${artifact.name}`);
     editor.setAttribute('autocomplete', 'off');
     editor.setAttribute('autocapitalize', 'off');
+    const savedCode = artifact.baseCode.replace(/\r\n?/g, '\n');
     editor.addEventListener('input', () => {
-      if (editor.value === artifact.baseCode) drafts.delete(artifact.key);
+      if (editor.value === savedCode) drafts.delete(artifact.key);
       else drafts.set(artifact.key, editor.value);
     });
-    target.replaceChildren(editor);
+    const shell = element('div', { className: 'workbench-editor' }, editor);
+    addSelectionEditor(shell, editor, artifact, savedCode);
+    target.replaceChildren(shell);
+  }
+
+  function addSelectionEditor(shell, editor, artifact, savedCode) {
+    const trigger = button('Edit Selection with SuperAI', 'button selection-trigger');
+    const panel = element('section', { className: 'selection-panel', hidden: true });
+    panel.setAttribute('aria-label', 'Edit Selection with SuperAI');
+    let applying = false;
+    const hasSelection = () => editor.selectionEnd > editor.selectionStart;
+    const updateTrigger = () => { trigger.hidden = !hasSelection() || !panel.hidden; };
+    const isCurrent = ({ content, start, end }) => editor.isConnected && selected === artifact.key &&
+      editor.value === content && editor.selectionStart === start && editor.selectionEnd === end;
+    const requireCurrent = (snapshot) => {
+      if (!isCurrent(snapshot)) throw new Error('The editor or selection changed. Revert this preview and select the text again.');
+    };
+    const closePanel = () => {
+      panel.replaceChildren();
+      panel.hidden = true;
+      editor.focus({ preventScroll: true });
+      updateTrigger();
+    };
+    shell.append(trigger, panel);
+    updateTrigger();
+    for (const event of ['select', 'selectionchange', 'keyup', 'pointerup', 'input']) editor.addEventListener(event, updateTrigger);
+    shell.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || panel.hidden || applying || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closePanel();
+    });
+
+    function review(snapshot, path, result) {
+      const { content, start, end } = snapshot;
+      const { id, original, replacement, diff } = result;
+      if (typeof replacement !== 'string' || typeof diff !== 'string' || original !== content.slice(start, end) ||
+          result.content !== content.slice(0, start) + replacement + content.slice(end) || (path && typeof id !== 'string')) {
+        throw new Error('The rewrite did not match the selected text.');
+      }
+      const changes = element('pre', { className: 'diff-code selection-diff', tabIndex: 0 });
+      changes.setAttribute('aria-label', 'Selection diff');
+      renderDiffLines(diff, changes);
+      const accept = button('Accept', 'button primary');
+      const revert = button('Revert');
+      accept.disabled = original === replacement;
+      const error = element('p', { className: 'dialog-error', role: 'alert' });
+      accept.addEventListener('click', async () => {
+        if (applying) return;
+        try {
+          requireCurrent(snapshot);
+          applying = accept.disabled = revert.disabled = editor.readOnly = true;
+          error.textContent = '';
+          if (path) {
+            const saved = await api('/workspace/selection/apply', { method: 'POST', body: { id } });
+            if (saved?.path !== path || typeof saved.content !== 'string' || saved.content.replace(/\r\n?/g, '\n') !== result.content) {
+              throw new Error('The saved rewrite could not be verified. Reopen the file to check its contents.');
+            }
+            filesLoaded = false;
+            const refreshed = await readFile({ path, runnable: artifact.runnable }).catch((failure) => {
+              report(failure);
+              return null;
+            });
+            if (!refreshed) {
+              if (editor.isConnected) closePanel();
+              return;
+            }
+            if (currentFile?.key === artifact.key && currentFile.code === artifact.baseCode) {
+              currentFile = refreshed;
+            }
+            if (editor.isConnected) {
+              selectTab('source');
+              const activeEditor = byId('artifact-view').querySelector('.code-editor');
+              activeEditor?.focus({ preventScroll: true });
+              if (activeEditor?.value === result.content) activeEditor.setSelectionRange(start, start + replacement.length);
+            }
+            notice(`Updated ${artifact.name}.`);
+          } else {
+            editor.setRangeText(replacement, start, end, 'select');
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+            closePanel();
+          }
+        } catch (failure) {
+          error.textContent = failure.message;
+        } finally {
+          applying = accept.disabled = revert.disabled = editor.readOnly = false;
+        }
+      });
+      revert.addEventListener('click', closePanel);
+      panel.replaceChildren(element('p', { className: 'selection-heading', textContent: 'Review rewrite' }),
+        ...(original === replacement ? [element('p', { textContent: 'No changes proposed.' })] : [changes]),
+        element('p', { className: 'dialog-note', textContent: path ? `Accept saves this change to ${path}.` : 'Accept applies this change to your draft.' }),
+        error, element('div', { className: 'form-actions' }, accept, revert));
+      revert.focus();
+    }
+
+    trigger.addEventListener('click', () => {
+      if (!hasSelection()) return;
+      const snapshot = { content: editor.value, start: editor.selectionStart, end: editor.selectionEnd };
+      const path = snapshot.content === savedCode ? artifact.path : undefined;
+      const instructions = element('textarea', { rows: 3, required: true, maxLength: 2000, placeholder: 'Describe how to rewrite the selection' });
+      const form = formWithAction([field('Selection instructions', instructions)], 'Preview rewrite', async () => {
+        requireCurrent(snapshot);
+        const request = instructions.value.trim();
+        if (!request) throw new Error('Enter instructions for the rewrite.');
+        const result = await api('/workspace/selection/preview', { method: 'POST', body: { ...snapshot, path, instructions: request } });
+        if (!form.isConnected) return;
+        requireCurrent(snapshot);
+        review(snapshot, path, result);
+      });
+      const cancel = button('Cancel');
+      cancel.addEventListener('click', closePanel);
+      form.querySelector('.form-actions').append(cancel);
+      panel.replaceChildren(form);
+      panel.hidden = false;
+      updateTrigger();
+      instructions.focus();
+    });
   }
 
   function renderStreamingCode(target, artifact) {
@@ -167,8 +287,7 @@ export function createWorkbench(deps) {
     selectTab('source');
   }
 
-  function renderDiffLines(diff) {
-    const body = byId('workspace-diff-code');
+  function renderDiffLines(diff, body = byId('workspace-diff-code')) {
     const lines = diff.split(/\r?\n/);
     if (lines.at(-1) === '') lines.pop();
     body.replaceChildren(...lines.map((line, index) => {
@@ -179,6 +298,101 @@ export function createWorkbench(deps) {
       return element('span', { className, textContent: `${line}\n` });
     }));
     body.hidden = !lines.length;
+  }
+
+  function reviewAider(result) {
+    const panel = byId('workbench-aider');
+    const differences = result.files.map(({ path, diff }) => {
+      const code = element('pre', { className: 'diff-code aider-review-diff', ariaLabel: `Diff for ${path}`, tabIndex: 0 });
+      renderDiffLines(diff, code);
+      return element('section', { className: 'aider-review-file' }, element('strong', { textContent: path }), code);
+    });
+    const back = button('New preview');
+    back.addEventListener('click', () => openAider().catch(report));
+    const apply = formWithAction([], 'Apply reviewed changes', async () => {
+      const changedDraft = result.files.some(({ path }) => drafts.has(`workspace:${path}`));
+      if (changedDraft) throw new Error('Save or discard the open drafts before applying this review.');
+      await api('/workspace/aider/apply', { method: 'POST', body: JSON.stringify({ id: result.id }) });
+      const message = `Applied Aider changes to ${result.files.length} ${result.files.length === 1 ? 'file' : 'files'}.`;
+      if (apply.isConnected) panel.replaceChildren(element('p', { role: 'status', textContent: message }), back);
+      if (currentFile && result.files.some(({ path }) => path === currentFile.path)) {
+        const previous = currentFile;
+        try {
+          const refreshed = await readFile(previous);
+          if (currentFile === previous) currentFile = refreshed;
+        } catch (error) {
+          report(error);
+        }
+      }
+      refreshFiles();
+      if (open) render();
+    });
+    panel.replaceChildren(element('h3', { textContent: 'Review Aider changes' }),
+      element('p', { textContent: result.note || `Proposed locally with ${result.model}.` }),
+      ...differences, apply, back);
+  }
+
+  async function openAider() {
+    selectTab('aider');
+    const panel = byId('workbench-aider');
+    const loading = element('p', { role: 'status', textContent: 'Checking the local engine and workspace…' });
+    panel.replaceChildren(loading);
+    const [status] = await Promise.all([api('/workspace/aider/status'), refreshFiles()]);
+    if (!loading.isConnected) return;
+    if (!status.available || fileError) {
+      loading.textContent = fileError || 'The local Aider engine is unavailable.';
+      return;
+    }
+    const extensions = new Set(status.extensions);
+    const matches = files.filter(({ path, text }) =>
+      text && extensions.has(`.${path.split('.').at(-1).toLowerCase()}`) &&
+      !path.split('/').some((part) => part.startsWith('.')));
+    if (!matches.length) {
+      loading.textContent = 'Save a source file to the workspace to start an Aider review.';
+      const refresh = button('Refresh files');
+      refresh.addEventListener('click', () => openAider().catch(report));
+      panel.append(refresh);
+      return;
+    }
+    const picker = element('fieldset', { className: 'aider-picker' },
+      element('legend', { textContent: 'Choose up to 8 source files' }));
+    const choices = matches.map(({ path }) => element('input', {
+      type: 'checkbox', value: path, checked: path === currentFile?.path
+    }));
+    for (const input of choices) {
+      picker.append(element('label', { className: 'aider-file-choice' },
+        input, element('span', { textContent: input.value })));
+    }
+    const instruction = element('textarea', { rows: 4, required: true, maxLength: 4000 });
+    const progress = element('p', { role: 'status' });
+    const cancel = button('Stop generation', 'button');
+    cancel.hidden = true;
+    cancel.addEventListener('click', () => stop(false));
+    const form = formWithAction([picker, field('What should Aider change?', instruction), progress, cancel],
+      'Generate diff', async () => {
+        if (aiderBusy) throw new Error('Aider is already generating a preview.');
+        const paths = choices.filter(({ checked }) => checked).map(({ value }) => value);
+        if (!paths.length || paths.length > 8) throw new Error('Choose between 1 and 8 workspace files.');
+        if (paths.some((path) => drafts.has(`workspace:${path}`))) {
+          throw new Error('Save or discard the selected files’ open drafts before generating a preview.');
+        }
+        aiderBusy = true;
+        progress.textContent = 'Generating a local preview…';
+        cancel.hidden = false;
+        try {
+          const result = await api('/workspace/aider/preview', {
+            method: 'POST', body: JSON.stringify({ files: paths, instruction: instruction.value })
+          });
+          if (!form.isConnected) return;
+          if (result.id) reviewAider(result);
+          else progress.textContent = 'Aider returned no file changes for this request.';
+        } finally {
+          if (progress.textContent.startsWith('Generating')) progress.textContent = '';
+          aiderBusy = false;
+          cancel.hidden = true;
+        }
+      });
+    panel.replaceChildren(element('h3', { textContent: 'Local Aider' }), form);
   }
 
   async function renderDiff(artifact, serial) {
@@ -297,6 +511,8 @@ export function createWorkbench(deps) {
     byId('workbench-terminal').hidden = tab !== 'terminal';
     byId('workbench-files').hidden = tab !== 'files';
     byId('workbench-diff').hidden = tab !== 'diff';
+    byId('workbench-aider').hidden = tab !== 'aider';
+    byId('workspace-aider').setAttribute('aria-pressed', String(tab === 'aider'));
     const target = byId('artifact-view');
     target.hidden = !displayable;
     clearArtifactPreview(target);
@@ -536,11 +752,15 @@ export function createWorkbench(deps) {
     byId('artifact-run').addEventListener('click', () => runArtifact().catch(report));
     byId('workspace-refresh').addEventListener('click', refreshFiles);
     byId('workspace-export').addEventListener('click', exportZip);
+    byId('workspace-aider').addEventListener('click', () => {
+      if (byId('workbench-aider').childElementCount) selectTab('aider');
+      else openAider().catch(report);
+    });
   }
 
   return {
     bind, reset, openArtifact, noteTool, updateStreamingArtifacts, clearStreamingArtifacts,
-    isRunning: () => busy,
+    isRunning: () => busy || aiderBusy,
     noteStop: (count) => pushOutput(`Stopped ${count} workspace ${count === 1 ? 'process' : 'processes'}.`)
   };
 }

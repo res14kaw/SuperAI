@@ -1,0 +1,40 @@
+{
+  "servers": {
+    "context7": {
+      "label": "Context7 Live Docs",
+      "transport": "stdio",
+      "package": "@upstash/context7-mcp",
+      "version": "4.9.4",
+      "entry": "dist/index.js",
+      "integrity": "sha512-Qu+pr6zjgbvLvn//H9xshFvY8Lc/xSkbpbBYHMNCU5PHqSJ8yO1OV2uuLTgnPS12WXikPv2giVFcDgLlTpJZLQ=="
+    },
+    "chrome_devtools": {
+      "label": "Chrome DevTools",
+      "transport": "stdio",
+      "package": "chrome-devtools-mcp",
+      "version": "1.15.0",
+      "entry": "out/Default/gen/src/bin/chrome-devtools-mcp.js",
+      "integrity": "sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw=="
+    },
+    "sequential_thinking": {
+      "label": "Sequential Thinking",
+      "transport": "stdio",
+      "package": "@modelcontextprotocol/server-sequential-thinking",
+      "version": "2.2.1",
+      "entry": "dist/index.js",
+      "integrity": "sha512-dO/PIoTN3gVmxEerEJ8MVoOhwkFNirzu0OUSdnL2ICBDyysyt83y/3RyRBYpIXpKsAO2dZ0k59UQ5ujYMqV7DQ=="
+    },
+    "workspace_files": {
+      "label": "Workspace Filesystem",
+      "transport": "local"
+    },
+    "workspace_git": {
+      "label": "Workspace Git",
+      "transport": "local"
+    },
+    "osint_defense": {
+      "label": "OSINT & Defensive Audit",
+      "transport": "local"
+    }
+  }
+}

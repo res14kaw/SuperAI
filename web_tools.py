@@ -86,24 +86,27 @@ def search_web(query, limit=5):
     if not query or len(query) > 400:
         raise ValueError("Enter a web search query of 1–400 characters.")
     limit = min(10, max(1, limit))
-    sources = []
-    search = DDGS(timeout=5)
-    for backend in ("duckduckgo", "yahoo"):
-        try:
-            sources = _search_sources(search.text(query, max_results=limit, backend=backend))
-        except DDGSException:
-            continue
-        if sources:
-            return sources[:limit]
+    try:
+        search = DDGS(timeout=5)
+        for backend in ("duckduckgo", "yahoo"):
+            try:
+                sources = _search_sources(search.text(query, max_results=limit, backend=backend))
+            except DDGSException:
+                continue
+            if sources:
+                return sources[:limit]
+    except (ImportError, OSError):
+        # Windows Application Control can block the optional DDGS native client.
+        pass
     try:
         # Bing's public RSS format provides direct links when DuckDuckGo is unavailable.
         feed = ElementTree.fromstring(_bing_rss(query), forbid_dtd=True)
         sources = _search_sources({"href": item.findtext("link"), "title": item.findtext("title"),
                                    "body": item.findtext("description")} for item in feed.findall("./channel/item"))
+        if sources:
+            return sources[:limit]
     except (ParseError, httpx.HTTPError, ValueError):
         pass
-    if sources:
-        return sources[:limit]
     raise ValueError("The public search engines returned no results or are temporarily unavailable.")
 
 

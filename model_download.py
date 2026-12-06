@@ -13,11 +13,11 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
 from pathlib import Path
 
-from local_state import STATE_DIR
+from local_state import DEFAULT_MODEL, STATE_DIR
 
-DEFAULT_MODEL = "qwen2.5-coder:7b"
 REGISTRIES = ("https://registry.ollama.ai", "https://registry.ollama.com")
-REPOSITORY = "/v2/library/qwen2.5-coder"
+MODEL_NAME, MODEL_TAG = DEFAULT_MODEL.split(":", 1)
+REPOSITORY = f"/v2/library/{MODEL_NAME}"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 CHUNK = 4 * 1024 * 1024
 READ_SIZE = 64 * 1024
@@ -32,7 +32,7 @@ class RangeUnavailable(RuntimeError):
 def official_layer():
     for registry in REGISTRIES:
         try:
-            with OPENER.open(registry + REPOSITORY + "/manifests/7b", timeout=20) as response:
+            with OPENER.open(registry + REPOSITORY + f"/manifests/{MODEL_TAG}", timeout=20) as response:
                 manifest = json.loads(response.read(64_000))
             layer, = (item for item in manifest["layers"] if item["mediaType"] == "application/vnd.ollama.image.model")
             digest, size = layer["digest"], int(layer["size"])

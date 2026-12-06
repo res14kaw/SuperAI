@@ -433,6 +433,32 @@ class ConnectionsHub:
                           and record["config"].get("free_plan_confirmed") is True]
         return sorted(candidates, key=lambda record: record["priority"])
 
+    def import_legacy_cloud_keys(self, credentials) -> int:
+        """Copy validated provider keys into the vault without network tests or enabling usage."""
+        with self._locked():
+            records = self._load()
+            existing = {(entry["config"].get("provider"), entry["config"].get("api_key"))
+                        for entry in records.values() if entry["kind"] == "cloud"}
+            now = _utc_now()
+            added = 0
+            for provider, key in credentials:
+                if provider not in {"gemini", "openrouter"} or (provider, key) in existing:
+                    continue
+                if len(records) >= 50:
+                    raise ConnectionError("The vault needs a free slot before importing additional cloud keys.")
+                config = validate_config("cloud", {"provider": provider, "api_key": key, "free_plan_confirmed": False},
+                                         require_eligible=False)
+                identifier = uuid4().hex
+                records[identifier] = {"id": identifier, "kind": "cloud", "label": CLOUD_PRESETS[provider]["label"] + " (imported)",
+                                       "config": config, "enabled": False, "status": "untested",
+                                       "test_note": "Confirm free-tier eligibility before enabling this imported connection.",
+                                       "created_at": now, "updated_at": now, "revision": uuid4().hex}
+                existing.add((provider, key))
+                added += 1
+            if added:
+                self._save(records)
+            return added
+
     def cloud_models(self, identifier, *, refresh=False):
         """Discover models using a saved cloud key and return public catalog metadata."""
         with self._locked():

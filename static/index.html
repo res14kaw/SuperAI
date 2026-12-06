@@ -96,7 +96,9 @@
         <button data-dialog="pins" aria-label="Pinned prompts" title="Pinned prompts"><svg class="icon"><use href="#icon-pin"></use></svg><span>Pinned prompts</span></button>
         <button data-dialog="memory" aria-label="Long-term memory" title="Long-term memory"><svg class="icon"><use href="#icon-memory"></use></svg><span>Long-term memory</span></button>
         <button data-dialog="models" aria-label="Model manager" title="Model manager"><svg class="icon"><use href="#icon-models"></use></svg><span>Model manager</span></button>
+        <button data-dialog="upgrade-scout"><svg class="icon" aria-hidden="true"><use href="#icon-models"></use></svg><span>AI Upgrade Scout</span></button>
         <button data-dialog="settings" aria-label="Settings" title="Settings"><svg class="icon"><use href="#icon-settings"></use></svg><span>Settings</span></button>
+        <button class="custom-agent-trigger" data-dialog="custom-agents" aria-label="+ Create Custom Agent" title="Create Custom Agent"><svg class="icon" aria-hidden="true"><use href="#icon-plus"></use></svg><span>Create Custom Agent</span></button>
         <button class="connections-trigger" data-dialog="connections" aria-label="Connections &amp; Extensions" aria-keyshortcuts="Control+E" title="Connections &amp; Extensions (Ctrl+E)"><svg class="icon"><use href="#icon-connections"></use></svg><span>Connections &amp; Extensions</span></button>
       </nav>
       <div class="connection" aria-live="polite"><span id="connection-dot"></span><div><strong id="connection-label">Checking Ollama</strong><small id="connection-subtitle">127.0.0.1</small></div></div>
@@ -178,7 +180,7 @@
         </main>
 
         <aside id="workspace" class="workspace" aria-label="Workbench" hidden>
-          <div class="workspace-heading"><div><h2>Workbench</h2><span id="artifact-count"></span></div><div class="workspace-header-actions"><button class="button" id="workspace-export">Export ZIP</button><button class="icon-button" id="workspace-expand" aria-label="Expand workbench" aria-pressed="false" title="Expand workbench"><svg class="icon"><use href="#icon-expand"></use></svg></button><button class="icon-button" id="workspace-close" aria-label="Close workbench" title="Close workbench"><svg class="icon"><use href="#icon-close"></use></svg></button></div></div>
+          <div class="workspace-heading"><div><h2>Workbench</h2><span id="artifact-count"></span></div><div class="workspace-header-actions"><button class="button" id="workspace-aider" aria-pressed="false" aria-controls="workbench-aider" title="Review local AI edits to workspace files">Aider</button><button class="button" id="workspace-export">Export ZIP</button><button class="icon-button" id="workspace-expand" aria-label="Expand workbench" aria-pressed="false" title="Expand workbench"><svg class="icon"><use href="#icon-expand"></use></svg></button><button class="icon-button" id="workspace-close" aria-label="Close workbench" title="Close workbench"><svg class="icon"><use href="#icon-close"></use></svg></button></div></div>
           <nav class="workbench-tabs" aria-label="Workbench views">
             <button id="artifact-source-tab" data-workbench-tab="source" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-code"></use></svg><span>Code Editor</span></button>
             <button id="artifact-diff-tab" data-workbench-tab="diff" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-diff"></use></svg><span>Diff View</span></button>
@@ -210,6 +212,7 @@
             <div class="files-header"><span id="workspace-file-count" role="status"></span><button class="icon-button" id="workspace-refresh" aria-label="Refresh workspace files" title="Refresh workspace files"><svg class="icon"><use href="#icon-refresh"></use></svg></button></div>
             <ul id="workspace-files-list" class="dialog-list"></ul>
           </section>
+          <section class="workbench-aider" id="workbench-aider" aria-label="Local Aider" hidden></section>
         </aside>
       </div>
     </div>

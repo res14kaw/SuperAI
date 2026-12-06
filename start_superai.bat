@@ -28,7 +28,7 @@ if errorlevel 1 goto failed
 if errorlevel 1 goto failed
 
 :launch
-rem The native launcher creates a fresh session credential off the command line.
+rem The native launcher handles desktop authentication and the Ctrl+Shift+Space listener.
 ".venv\Scripts\python.exe" launcher.py %*
 if errorlevel 1 goto failed
 exit /b 0
@@ -36,7 +36,7 @@ exit /b 0
 :missing_python
 echo Python 3.11 or later is required. Install 64-bit Python from python.org and reopen SuperAI.
 :failed
-echo SuperAI could not finish starting. See the message above and the logs in %%LOCALAPPDATA%%\SuperAI.
+echo SuperAI could not finish starting. See the message above and the logs in C:\SuperAI or %%LOCALAPPDATA%%\SuperAI.
 if "%SUPERAI_NO_PAUSE%"=="1" exit /b 1
 pause
 exit /b 1

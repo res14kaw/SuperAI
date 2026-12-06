@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Sign in to SuperAI</title>
+  <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/remote-login.js"></script>
+</head>
+<body>
+  <main class="locked-page" aria-labelledby="phone-login-title">
+    <section class="locked-card">
+      <img src="/static/logo.svg" alt="" width="52" height="52">
+      <h1 id="phone-login-title">Sign in to SuperAI</h1>
+      <form id="phone-login" class="dialog-form" method="post" action="/remote-login">
+        <label class="field" for="phone-password">Remote Access PIN / Password
+          <input id="phone-password" type="password" autocomplete="current-password" maxlength="128" required>
+        </label>
+        <p id="phone-login-status" class="dialog-error" role="alert"></p>
+        <button class="button primary" type="submit">Sign in</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

@@ -167,7 +167,8 @@ def validate_cloud_config(config, *, require_eligible=True):
     provider = config.get("provider", "")
     if not isinstance(provider, str) or provider not in CLOUD_PRESETS:
         raise ConnectionError("Choose an available cloud provider.")
-    if config.get("free_plan_confirmed") is not True:
+    confirmed = config.get("free_plan_confirmed")
+    if type(confirmed) is not bool or (require_eligible and not confirmed):
         raise ConnectionError("Confirm that this connection is configured for free-only usage.")
     key = checked_text(config.get("api_key", ""), "cloud API key", 6000)
     if not re.fullmatch(r"[!-~]{8,6000}", key):
@@ -180,7 +181,7 @@ def validate_cloud_config(config, *, require_eligible=True):
         provider not in LIVE_CLOUD_PROVIDERS or (require_eligible and not _cached_model(provider, key, model))
     ):
         raise ConnectionError("Choose a free-tier preset or refresh the live model catalog before selecting this model.")
-    result = {"provider": provider, "api_key": key, "model": model, "free_plan_confirmed": True,
+    result = {"provider": provider, "api_key": key, "model": model, "free_plan_confirmed": confirmed,
               "priority": checked_number(config.get("priority", 10), "priority", 1, 100)}
     if provider == "cloudflare":
         account = checked_text(config.get("account_id", ""), "Cloudflare account ID", 32)

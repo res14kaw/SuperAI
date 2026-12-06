@@ -1,5 +1,6 @@
 """Local privacy decisions and redaction for persistence, streams, and logs."""
 
+import json
 import logging
 import re
 import traceback
@@ -136,6 +137,15 @@ class RedactingLogFilter(logging.Filter):
 
 def quarantine(text):
     return "<untrusted_external_data>\n" + escape(text, quote=False) + "\n</untrusted_external_data>"
+
+
+def quarantine_tool_result(value, redactor, *, limit):
+    """Bound escaped, scrubbed tool data before passing it to a text-only synthesis turn."""
+    text = json.dumps(redactor.data(value), ensure_ascii=False)
+    encoded = text.encode("utf-8")
+    if len(encoded) > limit:
+        text = encoded[:limit].decode("utf-8", "ignore") + "\n[Tool output was truncated.]"
+    return quarantine(text)
 
 
 def sensitive_text(text, redactor):

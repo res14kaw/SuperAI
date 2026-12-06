@@ -8,17 +8,19 @@ from dataclasses import dataclass
 
 import httpx
 
+from local_state import DEFAULT_MODEL
+
 OLLAMA_URL = "http://127.0.0.1:11434"
-DEFAULT_MODEL = "qwen2.5-coder:7b"
 DEFAULT_REPEAT_PENALTY = 1.1
 LOW_MEMORY_MODEL = "qwen2.5-coder:1.5b"
 PRESETS = [
-    {"name": DEFAULT_MODEL, "label": "Coding", "description": "Qwen 2.5 Coder 7B · about 4.7 GB"},
+    {"name": DEFAULT_MODEL, "label": "Fast local", "description": "Llama 3.2 3B · about 2.0 GB"},
+    {"name": "qwen2.5-coder:7b", "label": "Coding", "description": "Qwen 2.5 Coder 7B · about 4.7 GB"},
     {"name": "llama3.1:8b", "label": "General", "description": "Llama 3.1 8B · about 4.9 GB"},
+    {"name": "moondream:1.8b", "label": "Local vision", "description": "Moondream 1.8B · about 1.7 GB"},
     {"name": "huihui_ai/qwen2.5-coder-abliterate:7b", "label": "Huihui Qwen Coder", "description": "Qwen 2.5 Coder 7B community variant"},
     {"name": "huihui_ai/dolphin3-abliterated:8b", "label": "Huihui Llama 3.1 (Dolphin 3)", "description": "Llama 3.1 8B community variant"},
     {"name": "gemma2:9b", "label": "Writing", "description": "Gemma 2 9B · about 5.4 GB"},
-    {"name": "llama3.2:3b", "label": "Lightweight", "description": "Llama 3.2 3B · about 2 GB"},
     {"name": LOW_MEMORY_MODEL, "label": "Lightweight coding", "description": "Qwen 2.5 Coder 1.5B · about 1 GB"},
 ]
 MODEL_BUDGET = 9_000_000_000
@@ -84,7 +86,7 @@ def _fallbacks(models, selected):
     def preference(item):
         name = item["name"].rsplit("/", 1)[-1].split(":", 1)[0].casefold()
         same_name = name == selected_name or name.startswith(selected_name + "-") or selected_name.startswith(name + "-")
-        return not same_name, not (family and _family(item) == family), -item["size"]
+        return item["name"] != DEFAULT_MODEL, not same_name, not (family and _family(item) == family), -item["size"]
 
     smaller = [item for item in models if isinstance(item.get("name"), str) and type(item.get("size")) is int
                and 0 < item["size"] < size and not (item.get("remote_host") or item.get("remote_model"))]
@@ -239,6 +241,22 @@ class Ollama:
                 reason = f"{requested_model} could not fit the current memory budget. Using {name} for this reply."
                 return LocalModelChoice(name, context, reason)
             raise OllamaMemoryError(f"{preferred_error} No compatible smaller installed model could fit.") from preferred_error
+
+    async def select_vision_model(self, requested_model: str, requested_context: int) -> LocalModelChoice | None:
+        models = await self.model_list()
+        candidates = sorted(models, key=lambda item: (item["name"] != requested_model, item.get("size", 0)))
+        for item in candidates:
+            name = item["name"]
+            try:
+                details = await self._local_details(name)
+                capabilities = details.get("capabilities")
+                if not isinstance(capabilities, list) or "vision" not in capabilities:
+                    continue
+                context = _fit_budget(item, models, details, requested_context)
+            except OllamaError:
+                continue
+            return LocalModelChoice(name, context)
+        return None
 
     @staticmethod
     def chat_payload(model, messages, settings, *, stream=True, schema=None):

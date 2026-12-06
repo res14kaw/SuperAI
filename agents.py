@@ -3,13 +3,15 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from agent import coding_events, has_private_connection_data, parse_model_output
 from connections_hub import ConnectionError
+from intent_router import defensive_target_matches
 from ollama_client import OllamaError
 
 
@@ -72,7 +74,8 @@ def connection_focus(plan, specs, message):
     return plan.focus == "connections" or (names_tool and not mentions_workspace)
 
 
-async def connected_events(hub, approvals, advertised, step, cancellation=None, lock_private=None):
+async def connected_events(hub, approvals, advertised, step, cancellation=None,
+                           lock_private=None) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     label = advertised.get((step.connection_id, step.tool))
     if label is None:
         yield "extension_result", {"error": "This action is unavailable in the enabled connections."}
@@ -114,29 +117,80 @@ async def connected_events(hub, approvals, advertised, step, cancellation=None, 
     yield "extension_result", result
 
 
+async def mcp_action_events(bridge, approvals, spec, step, cancellation, redactor, *,
+                            offline, message="") -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+    prepared = None
+    try:
+        if cancellation is not None and cancellation.cancelled:
+            yield "extension_result", {"cancelled": True, "error": "The MCP operation was stopped."}
+            return
+        if spec["server"] == "osint_defense" and not defensive_target_matches(spec["action"], step.arguments, message):
+            yield "extension_result", {"error": "Include the exact public hostname in your current request."}
+            return
+        prepared = bridge.prepare(spec["server"], spec["action"], step.arguments, offline=offline, redactor=redactor)
+        approved = False
+        if prepared.requires_approval:
+            preview = prepared.preview
+            fields = preview.get("fields", [])
+            if isinstance(fields, dict):
+                fields = [{"label": label, "value": value} for label, value in fields.items()]
+            else:
+                fields = [{"label": field.get("label") or field.get("name"), "value": field.get("value")}
+                          for field in fields if isinstance(field, dict)]
+            identifier, future = approvals.create()
+            try:
+                yield "approval_required", {"id": identifier, "action": spec["action"], "label": spec["connection_label"],
+                    "external": True, "target": preview["target"], "preview": preview.get("command") or spec["action"],
+                    "impact": preview["impact"], "fields": fields}
+                try:
+                    approved = await asyncio.wait_for(future, timeout=180) is True
+                except TimeoutError:
+                    pass
+            finally:
+                approvals.pending.pop(identifier, None)
+            if not approved:
+                yield "extension_result", {"denied": True, "error": "The MCP request was declined or expired."}
+                return
+        result = await bridge.execute(prepared, approved=approved, cancellation=cancellation, offline=offline)
+        yield "extension_result", result
+    except (ValueError, OSError) as exc:
+        yield "extension_result", {"error": redactor.text(str(exc))}
+    finally:
+        if prepared is not None:
+            bridge.discard(prepared)
+
+
 async def swarm_events(ollama, workspace, approvals, hub, model, messages, settings, current_mode, plan, specs,
-                       *, lock_private=None, **controls) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+                       *, lock_private=None, mcp=None, mcp_specs=(), offline=False,
+                       **controls) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     focused = connection_focus(plan, specs, messages[-1]["content"])
     task_instructions = "Approved task scope is the user's request. Use this working plan:\n" + "\n".join(
         f"{index}. {step}" for index, step in enumerate(plan.steps, 1)
     )
-    extension_handler: Callable[..., AsyncIterator[tuple[str, dict[str, Any]]]] | None = None
-    if specs:
+    extension_handler: Callable[..., AsyncGenerator[tuple[str, dict[str, Any]], None]] | None = None
+    if specs or mcp_specs:
         advertised = {(item["connection_id"], item["action"]): item["connection_label"] for item in specs}
+        mcp_advertised = {(item["connection_id"], item["action"]): item for item in mcp_specs}
 
         def dispatch_extension(step):
+            key = (step.connection_id, step.tool)
+            if mcp is not None and key in mcp_advertised:
+                return mcp_action_events(mcp, approvals, mcp_advertised[key], step, controls.get("cancellation"),
+                                         controls["redactor"], offline=offline, message=messages[-1]["content"])
             return connected_events(hub, approvals, advertised, step, controls.get("cancellation"), lock_private)
 
         extension_handler = dispatch_extension
         task_instructions += ("\n\nEnabled connected tools for this request. For an extension action, populate the exact "
                               "connection_id, tool (action name), and arguments defined below. Use an extension only when "
                               "the user asked for related data or an external action. Keep local information out of unrelated tools.\n"
-                              + json.dumps(specs, ensure_ascii=False))
+                              + json.dumps([*specs, *mcp_specs], ensure_ascii=False))
 
     worker = "Connected Extensions" if focused else "Coder & Terminal"
     yield "stage", stage(worker, "running", "Executing the plan with the tools relevant to this request.")
-    async for event, payload in coding_events(ollama, workspace, approvals, model, messages, settings, current_mode,
-                                             task_instructions=task_instructions, extension_handler=extension_handler,
-                                             connection_focus=focused, **controls):
-        yield event, payload
+    stream = coding_events(ollama, workspace, approvals, model, messages, settings, current_mode,
+                           task_instructions=task_instructions, extension_handler=extension_handler,
+                           connection_focus=focused, **controls)
+    async with aclosing(stream):
+        async for event, payload in stream:
+            yield event, payload
     yield "stage", stage(worker, "done", "The agent finished this task.")

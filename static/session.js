@@ -1,5 +1,13 @@
 export function requireSession(response, data) {
-  if (response.status !== 403 || data?.code !== 'session_required' && data?.detail?.code !== 'session_required') return;
+  const code = data?.code ?? data?.detail?.code;
+  if (response.status !== 403) return;
+  if (code === 'remote_session_required') {
+    window.location.replace('/remote-login');
+    const error = new Error('Sign in again with your SuperAI phone password.');
+    error.name = 'SessionRequired';
+    throw error;
+  }
+  if (code !== 'session_required') return;
   const dialog = document.getElementById('dialog');
   if (dialog?.open) dialog.close();
   document.getElementById('app').hidden = true;

@@ -20,8 +20,25 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from local_state import APP_URL, PROJECT_DIR, STATE_DIR, VOICE_MODEL, VOICE_MODEL_NAME
-from model_download import DEFAULT_MODEL, model_progress, stage_default_blob
+from local_state import (
+    APP_URL,
+    DEFAULT_MODEL,
+    LEGACY_STATE_DIR,
+    PROJECT_DIR,
+    STANDALONE_INSTALL,
+    STATE_DIR,
+    VOICE_MODEL,
+    VOICE_MODEL_NAME,
+)
+from model_download import model_progress, stage_default_blob
+from quick_bar import (
+    bind_desktop,
+    browser_executables,
+    close_stale_desktop,
+    configure_alt_space,
+    foreground_desktop,
+    is_running,
+)
 from session_auth import TOKEN_ENV, authorize_launch, new_launch_token
 from windows_backend import (
     listeners,
@@ -107,7 +124,8 @@ def _dependencies_work():
         return False
     imports = (
         "import bs4, comtypes, cryptography, ddgs, defusedxml, docx, fastapi, httpx, icalendar, "
-        "json_repair, openpyxl, pypdf, python_multipart, recurring_ical_events, uvicorn, vosk"
+        "json_repair, openpyxl, PIL.ImageGrab, playwright.sync_api, psutil, pypdf, python_multipart, "
+        "recurring_ical_events, uvicorn, vosk"
     )
     return subprocess.run([sys.executable, "-c", imports], cwd=PROJECT_DIR, check=False).returncode == 0
 
@@ -160,9 +178,10 @@ def locate_ollama():
     installed = local / "Programs" / "Ollama" / "ollama.exe"
     if installed.is_file():
         return str(installed)
-    standalone = STATE_DIR / "ollama-runtime" / "ollama.exe"
-    if standalone.is_file():
-        return str(standalone)
+    for state_dir in dict.fromkeys((STATE_DIR, LEGACY_STATE_DIR)):
+        standalone = state_dir / "ollama-runtime" / "ollama.exe"
+        if standalone.is_file():
+            return str(standalone)
     return shutil.which("ollama")
 
 
@@ -222,9 +241,10 @@ def pull_with_ollama():
 
 def pull_default(resumable=False):
     installed = get_json(OLLAMA_URL + "/api/tags").get("models", [])
-    if any(item.get("size", 0) > 0 and not item.get("remote_host") and "cloud" not in item.get("name", "").lower() for item in installed):
+    if any(item.get("name") == DEFAULT_MODEL and item.get("size", 0) > 0 and not item.get("remote_host")
+           for item in installed):
         return
-    print(f"Downloading {DEFAULT_MODEL} (about 4.7 GB, one time)…", flush=True)
+    print(f"Downloading {DEFAULT_MODEL} (about 2.0 GB, one time)…", flush=True)
     if not resumable and not any((STATE_DIR / "downloads").glob("sha256-*")):
         try:
             pull_with_ollama()
@@ -286,7 +306,8 @@ def _secure_server(health):
 
 def _build_identity():
     digest = hashlib.sha256()
-    for path in sorted(PROJECT_DIR.glob("*.py")) + [PROJECT_DIR / "requirements.txt"]:
+    config = ["requirements.txt", "mcp_servers.json"]
+    for path in sorted(PROJECT_DIR.glob("*.py")) + [PROJECT_DIR / name for name in config if (PROJECT_DIR / name).is_file()]:
         if not path.name.startswith("test_"):
             digest.update(path.name.encode("utf-8"))
             digest.update(path.read_bytes())
@@ -401,40 +422,77 @@ def _browser_handoff(launch_token):
     return marker, handoff
 
 
-def _open_browser(url):
-    roots = [Path(os.environ[path]) for path in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA") if path in os.environ]
-    for relative in ("Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"):
-        for root in roots:
-            browser = root / relative
-            if browser.is_file():
-                try:
-                    subprocess.Popen([str(browser), f"--app={url}", f"--user-data-dir={STATE_DIR / 'browser-profile'}",
-                                      "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
-                                      "--disable-background-networking"], close_fds=True)
-                    return
-                except OSError:
-                    continue
+def _open_browser(url, *, app_only=False):
+    for browser in browser_executables():
+        if STANDALONE_INSTALL and browser.name.casefold() != "msedge.exe":
+            continue
+        try:
+            subprocess.Popen([str(browser), f"--app={url}", f"--user-data-dir={STATE_DIR / 'browser-profile'}",
+                              "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+                              "--disable-background-networking", "--disable-background-mode"], close_fds=True)
+            return True
+        except OSError:
+            continue
+    if app_only or STANDALONE_INSTALL:
+        raise RuntimeError("SuperAI could not open its dedicated desktop window in Microsoft Edge.")
     if not webbrowser.open(url):
         raise RuntimeError("SuperAI could not open the browser window.")
+    return False
 
 
-def open_window(launch_token):
-    with _backend():
-        pass
-    marker, handoff = _browser_handoff(launch_token)
-    try:
-        _open_browser(handoff.as_uri())
-        deadline = time.monotonic() + 20
-        while marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        if marker.exists():
-            raise RuntimeError("The SuperAI window did not complete the sign-in handshake. Reopen the desktop shortcut.")
-    finally:
-        marker.unlink(missing_ok=True)
+def open_window(launch_token, *, app_only=False):
+    with launcher_lock("Desktop", 25_000) as acquired:
+        if not acquired:
+            raise RuntimeError("Another SuperAI desktop launch is still in progress.")
+        with _backend() as backend:
+            server = backend.identity.pid, backend.identity.creation_time
+        if foreground_desktop(STATE_DIR, server=server):
+            return
+        close_stale_desktop(STATE_DIR)
+        marker, handoff = _browser_handoff(launch_token)
         try:
-            handoff.unlink(missing_ok=True)
-        except OSError:
-            pass
+            dedicated = _open_browser(handoff.as_uri(), app_only=app_only)
+            deadline = time.monotonic() + 20
+            while marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if marker.exists():
+                raise RuntimeError("The SuperAI window did not complete the sign-in handshake. Reopen the desktop shortcut.")
+            if dedicated and not bind_desktop(STATE_DIR, server):
+                print("The SuperAI window opened, but Windows did not confirm its quick-launch identity.", flush=True)
+        finally:
+            marker.unlink(missing_ok=True)
+            try:
+                handoff.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _start_quick_bar():
+    if not is_running(STATE_DIR):
+        try:
+            start_background([sys.executable, str(PROJECT_DIR / "quick_bar.py")], "quick-bar.log")
+        except OSError as exc:
+            print(f"Quick-launch setup could not finish. {exc}", flush=True)
+
+
+def activate_desktop():
+    """Handle a keypress without running package installation or opening a second app window."""
+    with launcher_lock("Launch", 0) as acquired:
+        if not acquired:
+            return
+        token = new_launch_token()
+        if not listeners(APP_PORT):
+            start_server(token)
+        open_window(token, app_only=True)
+
+
+def _foreground_existing(build):
+    try:
+        with _backend() as backend:
+            return (backend.identity.build == build and _secure_server(get_json(APP_URL + "/health", timeout=1))
+                    and foreground_desktop(STATE_DIR, server=(backend.identity.pid, backend.identity.creation_time)))
+    except (OSError, RuntimeError):
+        return False
 
 
 def create_desktop_shortcut():
@@ -448,8 +506,8 @@ def _configure_launch(args, launch_token, resources):
         if not acquired:
             if args.shortcut_only or args.repair or args.debug_desktop or args.stop_server:
                 raise RuntimeError("Another SuperAI launcher is still preparing the local server.")
-            if not args.no_browser:
-                open_window(launch_token)
+            if not args.no_browser and not _foreground_existing(_build_identity()):
+                raise RuntimeError("Another SuperAI launcher is still opening the desktop.")
             return None, False
         if args.shortcut_only:
             print(f"SuperAI shortcut created at {create_desktop_shortcut()}", flush=True)
@@ -459,6 +517,13 @@ def _configure_launch(args, launch_token, resources):
             _prepare_port(build, stop=True)
             print("The SuperAI backend is stopped.", flush=True)
             return None, False
+        if not args.no_browser and not args.debug_desktop:
+            if args.alt_space is not None:
+                configure_alt_space(STATE_DIR, args.alt_space)
+            _start_quick_bar()
+            if not args.repair and not args.resume_model_ranges and _foreground_existing(build):
+                print(f"SuperAI is running at {APP_URL}", flush=True)
+                return None, False
         if not args.ui_only:
             provision_packages(repair=args.repair)
         try:
@@ -486,6 +551,8 @@ def main():
     parser.add_argument("--shortcut-only", action="store_true", help="set up the desktop shortcut without starting services")
     parser.add_argument("--debug-desktop", action="store_true", help="serve the authenticated desktop in the debugger process")
     parser.add_argument("--stop-server", action="store_true", help="stop a verified SuperAI backend")
+    parser.add_argument("--alt-space", action=argparse.BooleanOptionalAction, default=None,
+                        help="also let Alt+Space activate the dedicated SuperAI window")
     parser.add_argument("--server-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.name != "nt":

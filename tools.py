@@ -7,6 +7,7 @@ import difflib
 import os
 import re
 import stat
+import struct
 import tempfile
 import threading
 import zipfile
@@ -70,6 +71,7 @@ def cancelled_execution() -> dict:
 
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 MAX_VISIBLE_FILES = 500
 MAX_WORKSPACE_ENTRIES = 5000
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
@@ -81,6 +83,19 @@ MAX_DIFF_LINES = 4000
 RUNNABLE_EXTENSIONS = {".py", ".bat", ".cmd"}
 _RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$", re.IGNORECASE)
 _INVALID = re.compile(r'[<>:"|?*\x00-\x1f]')
+_CAPTURE_PATH = re.compile(r"captures/[A-Za-z0-9_-]{1,100}\.png")
+_PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+
+
+def is_capture_path(path: str) -> bool:
+    return _CAPTURE_PATH.fullmatch(path) is not None
+
+
+def _valid_capture(data: bytes) -> bool:
+    if not (24 <= len(data) <= MAX_CAPTURE_BYTES and data.startswith(_PNG_HEADER)):
+        return False
+    width, height = struct.unpack(">II", data[16:24])
+    return 1 <= width <= 4096 and 1 <= height <= 4096 and width * height <= 12_000_000
 
 
 def _validate_node(path: Path) -> os.stat_result | None:
@@ -209,6 +224,26 @@ class Workspace:
             except (OSError, UnicodeError) as exc:
                 raise WorkspaceError(f"Unable to read the workspace file: {exc.strerror if isinstance(exc, OSError) else 'expected UTF-8 text'}.") from exc
 
+    def write_capture(self, data: bytes, *, filename: str | None = None) -> str:
+        if not _valid_capture(data):
+            raise WorkspaceError("The capture did not produce a supported PNG image.")
+        label = "capture" if filename is None else filename.removesuffix(".png")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", label):
+            raise WorkspaceError("Use a short capture name with letters, digits, hyphens or underscores.")
+        path = f"captures/{label}-{uuid4().hex}.png"
+        with self._lock:
+            self._write_bytes(self._path(path), data, _MISSING)
+        return path
+
+    def read_capture(self, path: str) -> bytes:
+        if not is_capture_path(path):
+            raise WorkspaceError("Choose a workspace PNG capture.")
+        with self._lock, self._open_file(path) as (_, stream):
+            data = stream.read(MAX_CAPTURE_BYTES + 1)
+        if not _valid_capture(data):
+            raise WorkspaceError("The capture did not produce a supported PNG image.")
+        return data
+
     @contextmanager
     def _open_file(self, requested: str | Path):
         path = self._path(requested)
@@ -294,13 +329,18 @@ class Workspace:
         while len(self._edits) > MAX_EDIT_ENTRIES or sum(item.size for item in self._edits.values()) > MAX_EDIT_BYTES:
             del self._edits[next(iter(self._edits))]
 
-    def write(self, path: str | Path, content: str, *, expected_content: str | None = None) -> None:
+    def write(self, path: str | Path, content: str, *, expected_content: str | None = None,
+              preserve_bom: bool = False) -> None:
         data = self._encode_text(content)
         with self._lock:
             target = self._path(path)
             before = self._snapshot(target)
             if expected_content is not None and (before.raw is None or _display_text(before.raw) != expected_content):
                 raise WorkspaceConflict("The workspace file changed. Reopen it before saving your edits.")
+            if preserve_bom and before.raw is not None and before.raw.startswith(codecs.BOM_UTF8):
+                data = codecs.BOM_UTF8 + data
+                if len(data) > MAX_FILE_BYTES:
+                    raise WorkspaceError("The replacement exceeds the 2 MiB workspace file limit.")
             if before.raw == data:
                 return
             after = self._write_bytes(target, data, before)
@@ -318,6 +358,40 @@ class Workspace:
                 self._remember_edit(target, "delete", before, _MISSING)
             except OSError as exc:
                 raise WorkspaceError(f"Unable to delete the workspace file: {exc.strerror}.") from exc
+
+    def apply_reviewed_edits(self, edits: dict[str, tuple[str, str]]) -> list[str]:
+        """Apply a reviewed batch of changes to existing files."""
+        with self._lock:
+            pending: dict[Path, tuple[_FileSnapshot, bytes]] = {}
+            for path, (original, revised) in edits.items():
+                target = self._path(path)
+                before = self._snapshot(target)
+                if before.raw is None or _display_text(before.raw) != original:
+                    raise WorkspaceConflict("A workspace file changed. Generate a new preview before applying.")
+                encoded = self._encode_text(revised)
+                if before.raw.startswith(codecs.BOM_UTF8):
+                    encoded = self._encode_text("\ufeff" + revised)
+                if encoded != before.raw:
+                    pending[target] = (before, encoded)
+
+            completed: dict[Path, tuple[_FileSnapshot, _FileSnapshot]] = {}
+            try:
+                for target, (before, encoded) in pending.items():
+                    completed[target] = (before, self._write_bytes(target, encoded, before))
+            except (OSError, WorkspaceError):
+                failed = False
+                for target, (before, after) in reversed(completed.items()):
+                    try:
+                        if before.raw is not None:
+                            self._write_bytes(target, before.raw, after)
+                    except (OSError, WorkspaceError):
+                        failed = True
+                if failed:
+                    raise WorkspaceConflict("A concurrent file change prevented a full rollback. Review the workspace files.") from None
+                raise
+            for target, (before, after) in completed.items():
+                self._remember_edit(target, "write", before, after)
+            return [path.relative_to(self.root).as_posix() for path in completed]
 
     def last_edit(self, path: str | Path | None = None) -> dict | None:
         """Return the most recent in-session edit for a file or the workspace."""

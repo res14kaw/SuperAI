@@ -10,14 +10,21 @@ from pathlib import Path
 from threading import RLock
 from unicodedata import category, normalize
 
+from local_state import DEFAULT_MODEL
+
 DEFAULT_SETTINGS = {
-    "model": "qwen2.5-coder:7b",
+    "model": DEFAULT_MODEL,
     "system_prompt": "You are SuperAI, a helpful local AI assistant. Be accurate and clear.",
     "temperature": 0.6,
     "repeat_penalty": 1.1,
     "num_ctx": 8192,
     "mode": "safe",
     "routing_mode": "auto",
+    "system_agent_network": False,
+    "system_agent_browser": False,
+    "system_agent_health": False,
+    "system_agent_organizer": False,
+    "system_agent_screen": False,
 }
 
 _SCHEMA = """
@@ -509,6 +516,22 @@ class Database:
     def get_settings(self):
         with self._transaction() as conn:
             return self._read_settings(conn)
+
+    def get_setting(self, name, default=None):
+        with self._transaction() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
+            return default if row is None else json.loads(row["value"])
+
+    def change_setting(self, name, update):
+        with self._transaction() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
+            old = None if row is None else json.loads(row["value"])
+            value = update(old)
+            if value != old:
+                conn.execute("""INSERT INTO settings(name,value) VALUES (?,?)
+                             ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                             (name, json.dumps(value, ensure_ascii=False)))
+            return value
 
     @staticmethod
     def _read_settings(conn):

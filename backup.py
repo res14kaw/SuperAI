@@ -16,6 +16,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from connections_hub import MAX_VAULT_BYTES, ConnectionError, ConnectionsHub
+from custom_skills import SETTING as CUSTOM_AGENTS_SETTING
+from custom_skills import validate_profiles
 from database import DEFAULT_SETTINGS, Database
 from privacy import SecretRedactor
 
@@ -107,6 +109,12 @@ def _column_types(db: sqlite3.Connection, table: _Table) -> dict[str, str]:
 
 def _settings_value(key: str, value: str, redactor: SecretRedactor) -> str:
     decoded = json.loads(value)
+    if key == CUSTOM_AGENTS_SETTING:
+        try:
+            profiles = validate_profiles(redactor.data(decoded))
+        except ValueError as exc:
+            raise BackupError("The backup contains invalid custom agents.") from exc
+        return json.dumps([profile.model_dump() for profile in profiles], ensure_ascii=False)
     default = DEFAULT_SETTINGS.get(key)
     if key == "temperature":
         valid = type(decoded) in {int, float} and 0 <= decoded <= 2
@@ -118,6 +126,9 @@ def _settings_value(key: str, value: str, redactor: SecretRedactor) -> str:
         valid = decoded in ("safe", "autonomous")
     elif key == "routing_mode":
         valid = decoded in ("auto", "turbo", "offline")
+    elif isinstance(default, bool):
+        valid = type(decoded) is bool
+        decoded = False
     else:
         valid = isinstance(default, str) and isinstance(decoded, str)
     if not valid:

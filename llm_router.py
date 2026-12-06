@@ -68,7 +68,8 @@ def _public_input(messages, redactor):
 def _ordered_providers(providers, mode):
     configured = []
     for record in providers or ():
-        if not isinstance(record, dict) or record.get("enabled", True) is not True:
+        if (not isinstance(record, dict) or record.get("enabled", True) is not True
+                or record.get("free_plan_confirmed") is not True):
             continue
         try:
             config = validate_cloud_config({key: record[key] for key in CLOUD_FIELDS & record.keys()}, require_eligible=False)

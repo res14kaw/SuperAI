@@ -5,6 +5,7 @@ import json
 import secrets
 import socket
 import time
+from base64 import b64decode
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection
@@ -13,6 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -24,12 +26,66 @@ from connection_providers import ConnectionError as ProviderError
 from llm_router import CloudFailure
 from ollama_client import DEFAULT_MODEL, LocalModelChoice, Ollama
 from session_auth import SessionAuth
+from system_agents import SystemAgents
 
 PROJECT_DIR = Path(__file__).resolve().parent
 FENCE = chr(96) * 3
+FIXTURE_PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoCDP5DwAETgICIRib+AAAAABJRU5ErkJggg==")
 
 def verify_provider(kind, config, workspace):
     return "connected", "Verified against the local browser fixture."
+
+
+class FixtureWindows:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def specs(self):
+        return [{"action": "network_repair", "description": "Prepare a mocked DNS repair.", "arguments": {}}]
+
+    def prepare(self, action, arguments):
+        assert action == "network_repair" and arguments == {"operation": "flush_dns"}
+        return SimpleNamespace(action=action, needs_approval=True, preview={
+            "command": "ipconfig /flushdns", "target": "Windows DNS cache", "impact": "Clear cached address lookups."
+        })
+
+    def execute(self, request, *, approved, cancellation, offline):
+        assert approved and not cancellation.cancelled and not offline
+        self.calls.append(request.action)
+        return {"completed": True}
+
+    def discard(self, request):
+        pass
+
+
+class FixtureBrowser:
+    def __init__(self, workspace, calls):
+        self.workspace = workspace
+        self.calls = calls
+
+    async def close(self):
+        pass
+
+    async def discard(self, request):
+        pass
+
+    async def prepare(self, action, arguments):
+        assert action in {"submit_form", "screenshot"}
+        if action == "submit_form":
+            assert arguments == {"form": 0, "fields": {"favorite": "teal"}}
+        return SimpleNamespace(action=action, requires_approval=action == "submit_form", target="https://example.invalid/form",
+            impact="Send one submission to the current webpage.", preview={"command": "Submit form #0", "fields": [
+                {"label": "Masked field", "value": "••••"}, {"label": "Review fixture", "value": "<em>escaped form values</em>"}
+            ]})
+
+    async def execute(self, request, *, approved, cancellation):
+        assert not cancellation.cancelled
+        self.calls.append(request.action)
+        if request.action == "screenshot":
+            return {"path": self.workspace.write_capture(FIXTURE_PNG, filename="_edge-fixture")}
+        assert approved
+        return {"submitted": True}
+
 
 class BrowserOllama:
     chat_payload = staticmethod(Ollama.chat_payload)
@@ -51,7 +107,20 @@ class BrowserOllama:
         return [{"name": DEFAULT_MODEL, "size": 4_700_000_000, "loaded_size": 0}]
 
     async def request(self, method, endpoint, payload):
-        if payload.get("format", {}).get("title") == "Plan":
+        schema = payload.get("format", {}).get("title")
+        if schema == "_Replacement":
+            content = json.dumps({"replacement": "reviewed snippet"})
+        elif schema == "SystemStep":
+            prompt = payload["messages"][-1]["content"]
+            if "flush DNS" in prompt:
+                step = {"action": "network_repair", "arguments": {"operation": "flush_dns"}}
+            elif "browser screenshot" in prompt:
+                step = {"action": "browser_screenshot", "arguments": {}}
+            else:
+                assert "favorite color" in prompt
+                step = {"action": "browser_submit_form", "arguments": {"form": 0, "fields": {"favorite": "teal"}}}
+            content = json.dumps(step)
+        elif schema == "Plan":
             source = next((item for item in self.connections().list() if item["kind"] == "email" and item["enabled"]), None)
             assert source is not None
             self.steps = [
@@ -71,6 +140,9 @@ class BrowserOllama:
             yield {"status": "success"}
             return
         prompt = payload["messages"][-1]["content"]
+        if "Operation: " in prompt:
+            yield {"message": {"content": "The system fixture completed."}, "done": True}
+            return
         if "Wait until I stop this fixture" in prompt:
             yield {"message": {"content": "Waiting for stop. "}, "done": False}
             await asyncio.sleep(30)
@@ -141,7 +213,7 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     agent = page.get_by_role("button", name="Agent Mode", exact=True)
     agent.click()
     expect(agent).to_have_attribute("aria-pressed", "false")
-    page.get_by_role("button", name="New chat", exact=True).click()
+    page.locator("#new-thread").click()
 
     page.keyboard.press("Control+e")
     dialog.get_by_role("button", name="AI Cloud Compute & Free GPUs").click()
@@ -244,7 +316,7 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(quarantined.get_by_text("Tools paused for quarantined content", exact=True)).to_be_visible()
     agent.click()
 
-    page.get_by_role("button", name="New chat", exact=True).click()
+    page.locator("#new-thread").click()
     select_routing("Auto", "Cloud Turbo", "Turbo")
     vault_badge = page.get_by_text("Private Vault Thread (Local Locked)", exact=True)
     expect(vault_badge).not_to_be_visible()
@@ -301,12 +373,12 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(unlock).to_be_enabled()
     expect(research).to_be_disabled()
     assert cloud_calls == calls_after_unlock
-    page.get_by_role("button", name="New chat", exact=True).click()
+    page.locator("#new-thread").click()
     expect(vault_badge).not_to_be_visible()
 
     select_routing("Turbo", "100% Offline Vault", "Offline")
     for keyboard in (False, True):
-        page.get_by_role("button", name="New chat", exact=True).click()
+        page.locator("#new-thread").click()
         draft.fill("Wait until I stop this fixture")
         send.click()
         expect(page.get_by_text("Waiting for stop.", exact=True)).to_be_visible()
@@ -330,7 +402,251 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
             expect(recovery).to_be_visible()
 
 
-def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
+def check_system_agent_controls(page, expect, root):
+    dialog = page.get_by_role("dialog", name="Connections & Extensions")
+    page.keyboard.press("Control+e")
+    section = dialog.get_by_role("button", name="System Agents", exact=True)
+    with page.expect_response(lambda response: response.url == f"{root}/api/system-agents") as loaded:
+        section.click()
+    assert loaded.value.ok
+    agents = loaded.value.json()
+    assert {agent["id"] for agent in agents} == {"network", "browser", "health", "organizer", "screen"}
+    assert all(not agent["enabled"] for agent in agents)
+
+    def control(agent):
+        return dialog.get_by_role("checkbox", name=f"Enable {agent['label']}", exact=True)
+
+    for agent in agents:
+        toggle = control(agent)
+        expect(toggle).not_to_be_checked()
+        if not agent["available"]:
+            expect(toggle).to_be_disabled()
+
+    available = next(agent for agent in agents if agent["available"])
+    toggle_url = f"{root}/api/system-agents/{available['id']}"
+    with page.expect_response(lambda response: response.url == toggle_url and response.request.method == "PATCH") as enabled:
+        control(available).check()
+        dialog.get_by_role("button", name="Email accounts", exact=True).click()
+        section.click()
+    assert enabled.value.ok and enabled.value.json()["enabled"]
+    expect(control(available)).to_be_enabled()
+    expect(control(available)).to_be_checked()
+    for agent in agents:
+        if agent["id"] != available["id"]:
+            expect(control(agent)).not_to_be_checked()
+
+    with page.expect_response(lambda response: response.url == toggle_url and response.request.method == "PATCH") as disabled:
+        control(available).uncheck()
+    assert disabled.value.ok and not disabled.value.json()["enabled"]
+    expect(control(available)).to_be_enabled()
+    for agent in agents:
+        if agent["id"] in {"network", "browser"}:
+            control(agent).check()
+            expect(control(agent)).to_be_enabled()
+            expect(control(agent)).to_be_checked()
+    dialog.get_by_role("button", name="Close dialog").click()
+
+
+def check_system_agent_actions(page, expect, root, calls):
+    send = page.get_by_role("button", name="Send message", exact=True)
+    card = page.get_by_role("region", name="System action approval", exact=True)
+    network_prompt = "Please flush DNS for the fixture."
+    browser_prompt = "Submit the browser web form with favorite color teal."
+
+    def start(prompt):
+        page.locator("#new-thread").click()
+        page.locator("#message").fill(prompt)
+        send.click()
+
+    def decide(allow):
+        identifier = card.get_attribute("data-approval-id")
+        button = "Approve & Execute" if allow else "Deny"
+        with page.expect_response(lambda response: response.url == f"{root}/api/approvals/{identifier}") as result:
+            card.get_by_role("button", name=button, exact=True).click()
+        assert result.value.ok and result.value.request.post_data_json == {"allow": allow}
+        expect(card).not_to_be_visible()
+        expect(send).to_be_visible()
+
+    start(browser_prompt)
+    expect(card.get_by_label("Command or operation preview")).to_have_text("Submit form #0")
+    expect(card.get_by_text("https://example.invalid/form", exact=True)).to_be_visible()
+    expect(card.get_by_text("Send one submission to the current webpage.", exact=True)).to_be_visible()
+    expect(card.get_by_text("••••", exact=True)).to_be_visible()
+    expect(card.get_by_text("<em>escaped form values</em>", exact=True)).to_be_visible()
+    expect(card.locator("em")).to_have_count(0)
+    assert not calls
+    decide(False)
+    expect(page.get_by_text("Approval was declined or expired.", exact=False)).to_be_visible()
+    assert not calls
+
+    start(network_prompt)
+    expect(card.get_by_label("Command or operation preview")).to_have_text("ipconfig /flushdns")
+    expect(card.get_by_text("Windows DNS cache", exact=True)).to_be_visible()
+    expect(card.get_by_text("Clear cached address lookups.", exact=True)).to_be_visible()
+    assert not calls
+    decide(True)
+    expect(page.get_by_text("The system fixture completed.", exact=True)).to_be_visible()
+    assert calls == ["network_repair"]
+
+    start(browser_prompt)
+    expect(card).to_be_visible()
+    assert calls == ["network_repair"]
+    decide(True)
+    expect(page.get_by_text("The system fixture completed.", exact=True)).to_be_visible()
+    assert calls == ["network_repair", "submit_form"]
+    thread = page.evaluate("localStorage.getItem('superai-thread')")
+    history = page.request.get(f"{root}/api/threads/{thread}").json()
+    assert "Review fixture" not in json.dumps(history)
+
+    start(network_prompt)
+    expect(card).to_be_visible()
+    cancelled = card.get_attribute("data-approval-id")
+    stop = page.get_by_role("button", name="Stop / kill switch", exact=True)
+    stop.click()
+    expect(stop).to_be_enabled()
+    expect(send).to_be_visible()
+    expect(card).not_to_be_visible()
+    assert page.request.post(f"{root}/api/approvals/{cancelled}", data={"allow": True}).status == 404
+    assert calls == ["network_repair", "submit_form"]
+
+    start("Capture a browser screenshot for the fixture.")
+    image = page.get_by_role("img", name="Browser screenshot", exact=True)
+    expect(image).to_be_visible()
+    src = image.get_attribute("src")
+    assert src and src.startswith("/api/workspace/image?path=captures%2F_edge-fixture-")
+    expect(page.get_by_role("link", name="Open Browser screenshot at full size")).to_have_attribute("href", src)
+    assert image.evaluate("(node) => node.decode().then(() => node.naturalWidth)") == 1
+    expect(send).to_be_visible()
+    page.reload()
+    expect(image).to_have_attribute("src", src)
+    assert calls == ["network_repair", "submit_form", "screenshot"]
+    agent = page.get_by_role("button", name="Agent Mode", exact=True)
+    expect(agent).to_have_attribute("aria-pressed", "false")
+    agent.click()
+
+
+def check_selection_editor(page, expect, root):
+    path = "selection-fixture.txt"
+    file_url = f"{root}/api/workspace/file?path={path}"
+    prefix, original, suffix = "🙂 before ", "replace me", " after\n"
+    content = prefix + original + suffix
+    revised = prefix + "reviewed snippet" + suffix
+    saved_content = content.replace("\n", "\r\n")
+    saved_rewrite = revised.replace("\n", "\r\n")
+    assert page.request.put(file_url, data={"content": saved_content}).ok
+    page.locator("#new-thread").click()
+    page.get_by_role("button", name="Toggle workbench").click()
+    page.get_by_role("button", name="Workspace Files", exact=True).click()
+    page.get_by_role("button", name=f"Open {path}", exact=True).click()
+    editor = page.get_by_label(f"Edit {path}", exact=True)
+    edit_selection = page.get_by_role("button", name="Edit Selection with SuperAI", exact=True)
+    review = page.get_by_role("region", name="Edit Selection with SuperAI", exact=True)
+    expect(editor).to_have_value(content)
+    expect(edit_selection).not_to_be_visible()
+
+    def preview(expected_path):
+        editor.evaluate("""(node, marker) => {
+            const start = node.value.indexOf(marker);
+            node.focus();
+            node.setSelectionRange(start, start + marker.length);
+            node.dispatchEvent(new Event('select'));
+        }""", original)
+        expect(edit_selection).to_be_visible()
+        edit_selection.click()
+        review.get_by_label("Selection instructions").fill("Rewrite the selected phrase only.")
+        with page.expect_response(lambda response: response.url == f"{root}/api/workspace/selection/preview") as response:
+            review.get_by_role("button", name="Preview rewrite", exact=True).click()
+        assert response.value.ok, response.value.text()
+        request = response.value.request.post_data_json
+        assert request.get("path") == expected_path
+        assert request["start"] == len(prefix.encode("utf-16-le")) // 2
+        assert request["end"] - request["start"] == len(original)
+        diff = review.get_by_label("Selection diff")
+        expect(diff.locator(".diff-removed")).to_contain_text(original)
+        expect(diff.locator(".diff-added")).to_contain_text("reviewed snippet")
+
+    accept = review.get_by_role("button", name="Accept", exact=True)
+    revert = review.get_by_role("button", name="Revert", exact=True)
+    preview(path)
+    revert.click()
+    expect(editor).to_have_value(content)
+    assert page.request.get(file_url).json()["content"] == saved_content
+
+    preview(path)
+    with page.expect_response(lambda response: response.url == f"{root}/api/workspace/selection/apply") as saved:
+        accept.click()
+    assert saved.value.ok and set(saved.value.request.post_data_json) == {"id"}
+    expect(editor).to_have_value(revised)
+    assert page.request.get(file_url).json()["content"] == saved_rewrite
+
+    draft = content + "unsaved extra text\n"
+    editor.fill(draft)
+    preview(None)
+    editor.fill(draft + "another edit\n")
+    accept.click()
+    expect(review.get_by_role("alert")).to_contain_text("editor or selection changed")
+    expect(editor).to_have_value(draft + "another edit\n")
+    revert.click()
+
+    editor.fill(draft)
+    preview(None)
+    accept.click()
+    expect(editor).to_have_value(revised + "unsaved extra text\n")
+    assert page.request.get(file_url).json()["content"] == saved_rewrite
+
+
+def check_custom_agents_and_mcp(page, expect, root):
+    create = page.get_by_role("button", name="+ Create Custom Agent", exact=True)
+    with page.expect_response(lambda response: response.url == f"{root}/api/custom-agents") as loaded, \
+         page.expect_response(lambda response: response.url == f"{root}/api/custom-agents/tools") as catalog:
+        create.click()
+    dialog = page.get_by_role("dialog", name="Create Custom Agent")
+    starters = [agent for agent in loaded.value.json() if agent["starter"]]
+    assert len(starters) == 3
+    for agent in starters:
+        expect(dialog.get_by_role("button", name=f"Edit {agent['name']}", exact=True)).to_be_visible()
+    tool = next(tool for tool in catalog.value.json() if tool["id"] == "search_symbols")
+    dialog.get_by_label("Agent Name").fill("UI patch reviewer")
+    dialog.get_by_label("Instructions / Persona").fill("Review the selected patch carefully.")
+    dialog.get_by_label("Trigger Keywords").fill("ui fixture patch, ui fixture review")
+    dialog.get_by_role("checkbox", name=tool["label"], exact=True).check()
+    with page.expect_response(lambda response: response.url == f"{root}/api/custom-agents" and response.request.method == "POST") as created:
+        dialog.get_by_role("button", name="Create agent", exact=True).click()
+    assert created.value.ok and created.value.json()["tools"] == ["search_symbols"]
+    expect(dialog.get_by_text("Saved UI patch reviewer.", exact=True)).to_be_visible()
+    dialog.get_by_role("button", name="Close dialog").click()
+
+    create.click()
+    dialog.get_by_role("button", name="Edit UI patch reviewer", exact=True).click()
+    expect(dialog.get_by_label("Trigger Keywords")).to_have_value("ui fixture patch, ui fixture review")
+    dialog.get_by_role("checkbox", name="Enable keyword matching", exact=True).uncheck()
+    identifier = created.value.json()["id"]
+    with page.expect_response(lambda response: response.url == f"{root}/api/custom-agents/{identifier}" and response.request.method == "PATCH") as updated:
+        dialog.get_by_role("button", name="Save changes", exact=True).click()
+    assert updated.value.ok and not updated.value.json()["enabled"]
+    expect(dialog.get_by_role("button", name="Edit UI patch reviewer", exact=True).get_by_text("Disabled")).to_be_visible()
+    dialog.get_by_role("button", name="Close dialog").click()
+
+    page.keyboard.press("Control+e")
+    hub = page.get_by_role("dialog", name="Connections & Extensions")
+    with page.expect_response(lambda response: response.url == f"{root}/api/mcp/servers") as listed:
+        hub.get_by_role("button", name="MCP Servers", exact=True).click()
+    response = listed.value.json()
+    servers = response if isinstance(response, list) else response["servers"]
+    assert {"context7", "chrome_devtools", "sequential_thinking", "workspace_files", "workspace_git"} <= {server["id"] for server in servers}
+    built_in = next(server for server in servers if server["transport"] == "local" and server["enabled"] and server["available"])
+    discover = page.get_by_role("button", name=f"Discover tools from {built_in['label']}", exact=True)
+    with page.expect_response(lambda response: response.url == f"{root}/api/mcp/servers/{built_in['id']}/discover") as discovered:
+        discover.click()
+    assert discovered.value.ok and discovered.value.json()["status"] == "ready" and discovered.value.json()["tools"]
+    first_tool = discovered.value.json()["tools"][0]["name"]
+    server_row = hub.locator(".hub-entry").filter(has=discover)
+    server_row.locator("summary").click()
+    expect(server_row.get_by_text(first_tool, exact=True)).to_be_visible()
+    hub.get_by_role("button", name="Close dialog").click()
+
+
+def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, system_calls):
     errors, console, bad_http, remote = [], [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("console", lambda msg: console.append(msg.text) if msg.type == "error" else None)
@@ -541,7 +857,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
     expect(page.locator("#run-output")).to_contain_text("run from an unsaved edit")
 
     workspace.delete("fixture.py")  # The same managed mutation used by the coding agent.
-    page.get_by_role("button", name="New chat", exact=True).click()
+    page.locator("#new-thread").click()
     page.get_by_role("button", name="Toggle workbench", exact=True).click()
     diff_view.click()
     expect(page.get_by_text("Deleted · fixture.py", exact=True)).to_be_visible()
@@ -589,6 +905,10 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
     assert provider_calls[0][0:2] == ("email", "send_email")
     expect(page.get_by_text("Agent activity", exact=True).last).to_be_visible()
 
+    check_system_agent_controls(page, expect, root)
+    check_system_agent_actions(page, expect, root, system_calls)
+    check_selection_editor(page, expect, root)
+    check_custom_agents_and_mcp(page, expect, root)
     check_cloud_research_and_stop(page, expect, root, cloud_calls)
     page.set_viewport_size({"width": 390, "height": 740})
     page.get_by_role("button", name="Toggle sidebar").click()
@@ -602,7 +922,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls):
     assert not console, console
     assert not bad_http, bad_http
     assert not remote, remote
-    print("Edge confirmed the launcher, integrations, cloud fallback, private history unlock, cited research, emergency stop, and live workbench. No unexpected browser errors or external browser requests.")
+    print("Edge confirmed launcher authentication, system-agent approvals, cloud routing, Workbench selection editing, custom agents, and MCP discovery. No unexpected browser errors or external browser requests.")
 
 def main():
     try:
@@ -613,6 +933,7 @@ def main():
     provider_calls = []
     cloud_calls = []
     catalog_calls = []
+    system_calls = []
 
     def execute_provider(kind, action, config, arguments, workspace):
         provider_calls.append((kind, action, arguments))
@@ -661,7 +982,9 @@ def main():
         # The application accepts a duck-typed local replacement for its Ollama client.
         fake_ollama_factory = cast(type[Ollama], lambda: BrowserOllama(lambda: application.state.connections))
         application = create_app(Path(directory), ollama_factory=fake_ollama_factory,
-                                 session_auth=SessionAuth(bootstrap, state_dir=Path(directory)))
+                                 session_auth=SessionAuth(bootstrap, state_dir=Path(directory)),
+                                 system_agents_factory=lambda state_dir, workspace: SystemAgents(state_dir, workspace,
+                                     windows=FixtureWindows(system_calls), browser=FixtureBrowser(workspace, system_calls), windows_available=True))
 
         async def rewrite_scope(scope, receive, send):
             if scope["type"] == "http":
@@ -669,6 +992,8 @@ def main():
                                     for key, value in scope["headers"]]
                 if scope["method"] == "PATCH" and (scope["path"] == "/api/settings" or scope["path"].startswith("/api/connections/")):
                     await asyncio.sleep(.12)
+                if scope["method"] == "PATCH" and scope["path"].startswith("/api/system-agents/"):
+                    await asyncio.sleep(.2)
                 if scope["method"] == "POST" and scope["path"].endswith("/documents"):
                     await asyncio.sleep(.2)
             await application(scope, receive, send)
@@ -695,7 +1020,7 @@ def main():
                     page.set_default_timeout(8000)
                     authenticate_browser(page, playwright_api.expect, playwright_api.Error, root, bootstrap)
                     run_test(page, playwright_api.expect, root, application.state.connections, application.state.workspace,
-                             provider_calls, cloud_calls)
+                             provider_calls, cloud_calls, system_calls)
                 finally:
                     browser.close()
         finally:
