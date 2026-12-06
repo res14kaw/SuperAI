@@ -197,9 +197,11 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             for changes in cases:
                 with self.subTest(changes=changes):
                     frames = await self.run_router([cloud("groq")], **changes)
-                    self.assertEqual(frames[0][1]["provider"], "ollama")
+                    self.assertEqual(frames[0], ("status", {"type": "status", "step": "provider.local",
+                                                            "detail": "Using Local Ollama..."}))
+                    self.assertEqual(next(data for event, data in frames if event == "route")["provider"], "ollama")
             denied = await self.run_router([cloud("groq", free_plan_confirmed=False), cloud("openrouter", enabled=False)])
-            self.assertEqual(denied[0][1]["provider"], "ollama")
+            self.assertEqual(next(data for event, data in denied if event == "route")["provider"], "ollama")
             client.assert_not_called()
 
     async def test_partial_output_is_reset_before_successful_provider(self):
@@ -210,7 +212,13 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
 
         with http_fixture(responder):
             frames = await self.run_router([cloud("groq", 1), cloud("openrouter", 2)])
-        self.assertEqual([event for event, _ in frames if event != "token"], ["route", "reset", "warning", "route", "done"])
+        self.assertEqual([event for event, _ in frames if event not in {"token", "status"}],
+                         ["route", "reset", "warning", "route", "done"])
+        attempts = [payload for event, payload in frames if event == "status" and payload["step"] == "provider.connect"]
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(attempts[0]["detail"].startswith("Connecting to Groq"))
+        self.assertEqual(attempts[1]["state"], "failed")
+        self.assertTrue(attempts[2]["detail"].startswith("Connecting to OpenRouter"))
         visible = []
         for event, data in frames:
             if event == "token":
@@ -228,8 +236,8 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict("llm_router._LATENCIES", {"groq": 2.0, "gemini": 0.2}, clear=True), http_fixture(answer):
             turbo = await self.run_router(providers, mode="turbo")
             automatic = await self.run_router(providers)
-        self.assertEqual(turbo[0][1]["provider"], "gemini")
-        self.assertEqual(automatic[0][1]["provider"], "groq")
+        self.assertEqual(next(body for event, body in turbo if event == "route")["provider"], "gemini")
+        self.assertEqual(next(body for event, body in automatic if event == "route")["provider"], "groq")
 
     async def test_auto_prefers_gemini_and_openrouter_when_no_groq_is_configured(self):
         providers = [cloud("cloudflare", 1), cloud("custom", 2), cloud("openrouter", 15), cloud("gemini", 10)]
@@ -414,7 +422,9 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         response = provider_stream(sse_text("First token."), b"data: [DONE]\n\n")
         stream = stream_cascade(PUBLIC_MESSAGES, [cloud("openrouter")], local_tokens, mode="turbo", private=False, allow_cloud=True)
         with http_fixture(lambda request: response):
+            self.assertEqual((await anext(stream))[1]["step"], "provider.catalog")
             self.assertEqual((await anext(stream))[0], "route")
+            self.assertEqual((await anext(stream))[1]["step"], "provider.connect")
             self.assertEqual((await anext(stream))[0], "token")
             await stream.aclose()
         self.assertTrue(response.stream.closed if isinstance(response.stream, ResponseBody) else response.is_closed)

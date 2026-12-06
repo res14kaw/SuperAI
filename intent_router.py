@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from unicodedata import normalize
 
+from chat_progress import progress, short_detail
 from custom_skills import AgentProfile
 from osint_defense_mcp import EXTERNAL as PUBLIC_DEFENSE_TOOLS
 from osint_defense_mcp import public_domain
@@ -49,6 +50,15 @@ _STUDIO_INTENTS = tuple((re.compile(pattern, re.IGNORECASE), kind) for pattern, 
     (r"\b(?:make|create|render|build|produce|generate)\b.{0,70}\b(?:tiktok|video|photo reel)\b|^tiktok$", "tiktok"),
     (r"\b(?:edit|crop|resize|enhance|retouch)\b.{0,70}\b(?:photo|image|picture|thumbnail)s?\b", "photo"),
 ))
+_STUDIO_PROGRESS = {
+    "nature": "Engaging YouTube Nature Studio...",
+    "tiktok": "Engaging TikTok Video Director...",
+    "photo": "Engaging Photo Studio...",
+    "redesign": "Engaging Landscaping Photo Vision...",
+    "clock": "Checking the world clock...",
+    "weather": "Checking live weather...",
+    "stocks": "Fetching live stock movers...",
+}
 _DOMAIN_MENTION = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*(?![\w-])")
 
 
@@ -57,6 +67,15 @@ def studio_intent(message: str) -> str | None:
                  message, re.IGNORECASE):
         return None
     return next((kind for pattern, kind in _STUDIO_INTENTS if pattern.search(message)), None)
+
+
+def studio_progress(kind: str, *, location: str = "", stock_movers: bool = True):
+    detail = _STUDIO_PROGRESS.get(kind, "Preparing the requested Studio action...")
+    if kind == "weather" and (label := short_detail(location, 60)):
+        detail = f"Checking {label} weather..."
+    if kind == "stocks" and not stock_movers:
+        detail = "Fetching live stock prices..."
+    return progress(f"studio.{kind}", detail)
 
 
 def defensive_intent(message: str) -> str | None:

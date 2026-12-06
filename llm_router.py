@@ -6,6 +6,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -14,11 +15,15 @@ from typing import Any
 
 import httpx
 
+from chat_progress import progress
 from connection_providers import (
+    _MODEL_ID,
     CLOUD_FIELDS,
     CLOUD_PRESETS,
     ConnectionError,
+    _openrouter_free_model,
     cloud_headers,
+    cloud_model_catalog,
     cloud_url,
     endpoint,
     resolve_cloud_model,
@@ -27,7 +32,7 @@ from connection_providers import (
 from privacy import SafeStream, SecretRedactor
 from web_tools import _resolve_public
 
-_MODES = frozenset({"auto", "turbo"})
+_MODES = frozenset({"auto", "turbo", "sol-ultra"})
 _FLAGSHIP_POOL = ("gemini", "openrouter", "cerebras", "groq", "mistral", "huggingface", "cloudflare")
 _STUDIO_POOL = ("gemini", "openrouter", "huggingface", "cloudflare")
 _PREFERRED_WITHOUT_GROQ = frozenset({"gemini", "openrouter"})
@@ -37,6 +42,17 @@ _MAX_STREAM_BYTES = 3 * 1024 * 1024
 _MAX_SSE_FRAME = 512 * 1024
 _MAX_TOKENS = 2048
 _PROVIDER_TIMEOUT = 75
+SOL_ULTRA_CONTEXT = 1_000_000
+SOL_ULTRA_FIRST_TOKEN_TIMEOUT = 3.5
+SOL_ULTRA_CATALOG_TTL = 15 * 60
+_SOL_ULTRA_CATALOG_TIMEOUT = 5
+_SOL_ULTRA_CATALOG_RETRY = 60
+_SOL_ULTRA_CATALOG_URL = httpx.URL("https://openrouter.ai/api/v1/models")
+_SOL_ULTRA_CATALOG_BYTES = 4 * 1024 * 1024
+_SOL_ULTRA_COLD_WAIT = 0.4
+_SOL_ULTRA_DIRECT_MODELS = 4
+_SOL_ULTRA_FREE_ROUTER = "openrouter/free"
+_SOL_ULTRA_FLASH = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
 _DEFAULT_RATE_LIMIT_WAIT = 60
 _MAX_RATE_LIMIT_WAIT = 86_400
 _BILLING_WAIT = 300
@@ -46,15 +62,22 @@ _LATENCIES = {}
 class CloudFailure(RuntimeError):
     """A provider failure described without upstream messages or credentials."""
 
-    def __init__(self, message, *, model_unavailable=False, cooldown: float = 0):
+    def __init__(self, message, *, model_unavailable=False, cooldown: float = 0, status=None):
         super().__init__(message)
         self.model_unavailable = model_unavailable
         self.cooldown = cooldown
+        self.status = status
 
 
 class _NoProviderCookies(DefaultCookiePolicy):
     def set_ok(self, cookie, request):
         return False
+
+
+@dataclass(frozen=True)
+class SolUltraModel:
+    id: str
+    context_length: int
 
 
 class CloudHTTPPool:
@@ -63,6 +86,9 @@ class CloudHTTPPool:
     def __init__(self):
         self._clients: dict[tuple[str, int], httpx.AsyncClient] = {}
         self._cooldowns: dict[str, float] = {}
+        self._sol_models: tuple[SolUltraModel, ...] = ()
+        self._sol_refresh_at = 0.0
+        self._sol_refresh_lock = asyncio.Lock()
         self._closed = False
 
     def client(self, host: str, port: int) -> httpx.AsyncClient:
@@ -95,6 +121,13 @@ class CloudHTTPPool:
                 return
         self._cooldowns[scope] = max(self._cooldowns.get(scope, 0), time.monotonic() + seconds)
 
+    async def refresh_sol_ultra_catalog(self, is_enabled) -> None:
+        """Refresh public metadata in the background while Sol-Ultra is selected."""
+        while not self._closed:
+            if is_enabled():
+                await get_live_sol_ultra_models(cloud_pool=self)
+            await asyncio.sleep(5)
+
     async def aclose(self) -> None:
         self._closed = True
         clients = list(self._clients.values())
@@ -114,8 +147,100 @@ async def _provider_client(host, port, pool):
         yield pool.client(host, port)
 
 
-def _public_input(messages, redactor):
-    if not isinstance(messages, (list, tuple)) or not 1 <= len(messages) <= 64:
+def _sol_family(model: str) -> int:
+    name = model.casefold()
+    if "nemotron-3-ultra" in name:
+        return 0
+    if "inkling" in name:
+        return 1
+    if "nemotron-3" in name and "super" in name:
+        return 2
+    if "gemma-4-31b" in name:
+        return 3
+    if "gemma-4" in name:
+        return 4
+    return 5
+
+
+def _rank_sol_ultra_models(payload) -> tuple[SolUltraModel, ...]:
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise CloudFailure("the OpenRouter model catalog was invalid")
+    models: dict[str, SolUltraModel] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("active") is False:
+            continue
+        model, length = row.get("id"), row.get("context_length")
+        top_provider = row.get("top_provider")
+        endpoint_length = top_provider.get("context_length") if isinstance(top_provider, dict) else None
+        if type(length) is int and type(endpoint_length) is int and endpoint_length > 0:
+            length = min(length, endpoint_length)
+        if (not isinstance(model, str) or not _MODEL_ID.fullmatch(model)
+                or type(length) is not int or length < 256_000 or not _openrouter_free_model(row, model)):
+            continue
+        if row.get("is_open_weight") is False:
+            continue
+        context = min(length, SOL_ULTRA_CONTEXT)
+        if model not in models or context < models[model].context_length:
+            models[model] = SolUltraModel(model, context)
+    return tuple(sorted(models.values(), key=lambda entry: (
+        _sol_family(entry.id), -entry.context_length, entry.id,
+    )))
+
+
+async def _fetch_sol_ultra_catalog(cloud_pool):
+    host = _SOL_ULTRA_CATALOG_URL.host
+    addresses = await asyncio.to_thread(_resolve_public, host, 443)
+    async with _provider_client(host, 443, cloud_pool) as client:
+        for address in addresses[:3]:
+            try:
+                async with client.stream(
+                    "GET", _SOL_ULTRA_CATALOG_URL.copy_with(host=str(address)),
+                    headers={"Host": host, "Accept": "application/json", "Accept-Encoding": "identity"},
+                    extensions={"sni_hostname": host},
+                ) as response:
+                    response.raise_for_status()
+                    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                        raise CloudFailure("the OpenRouter model catalog was unexpectedly compressed")
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(data) + len(chunk) > _SOL_ULTRA_CATALOG_BYTES:
+                            raise CloudFailure("the OpenRouter model catalog exceeded the local size limit")
+                        data.extend(chunk)
+                    return _parse_response(data)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                continue
+    raise CloudFailure("the OpenRouter model catalog could not be reached securely")
+
+
+async def get_live_sol_ultra_models(*, cloud_pool: CloudHTTPPool | None = None) -> tuple[SolUltraModel, ...]:
+    """Discover free text models from OpenRouter without sending prompts or credentials."""
+    if cloud_pool is None:
+        pool = CloudHTTPPool()
+        try:
+            return await get_live_sol_ultra_models(cloud_pool=pool)
+        finally:
+            await pool.aclose()
+    if time.monotonic() < cloud_pool._sol_refresh_at:
+        return cloud_pool._sol_models
+    async with cloud_pool._sol_refresh_lock:
+        if time.monotonic() < cloud_pool._sol_refresh_at:
+            return cloud_pool._sol_models
+        try:
+            async with asyncio.timeout(_SOL_ULTRA_CATALOG_TIMEOUT):
+                cloud_pool._sol_models = _rank_sol_ultra_models(await _fetch_sol_ultra_catalog(cloud_pool))
+        except (CloudFailure, httpx.HTTPError, OSError, ValueError):
+            cloud_pool._sol_models = ()
+            cloud_pool._sol_refresh_at = time.monotonic() + _SOL_ULTRA_CATALOG_RETRY
+        else:
+            cloud_pool._sol_refresh_at = time.monotonic() + SOL_ULTRA_CATALOG_TTL
+        return cloud_pool._sol_models
+
+
+def _public_input(messages, redactor, *, sol_ultra=False):
+    max_messages = 2048 if sol_ultra else 64
+    max_bytes = 4 * SOL_ULTRA_CONTEXT if sol_ultra else _MAX_INPUT_BYTES
+    if not isinstance(messages, (list, tuple)) or not 1 <= len(messages) <= max_messages:
         return None
     result = []
     total = 0
@@ -131,10 +256,75 @@ def _public_input(messages, redactor):
             total += len(content.encode("utf-8"))
         except UnicodeError:
             return None
-        if total > _MAX_INPUT_BYTES:
+        if total > max_bytes:
             return None
         result.append({"role": role, "content": content})
     return result if any(item["role"] == "user" and item["content"].strip() for item in result) else None
+
+
+def _fit_sol_context(messages, context_length):
+    # Match the app's UTF-8 estimate, reserving room for response and chat framing.
+    budget = int((context_length - _MAX_TOKENS - 256) * 2.45)
+    if messages[-1]["role"] != "user":
+        return None
+    start = 0
+    while start < len(messages) - 1 and messages[start]["role"] == "system":
+        start += 1
+
+    def cost(message):
+        return len(message["content"].encode("utf-8")) + 32
+
+    required = messages[:start]
+    last = messages[-1]
+    budget -= cost(last) + sum(map(cost, required))
+    if budget < 0:
+        return None
+    selected = []
+    for index in range(len(messages) - 2, start - 1, -1):
+        item = messages[index]
+        size = cost(item)
+        if size > budget:
+            break
+        selected.append(item)
+        budget -= size
+    while selected and selected[-1]["role"] == "assistant":
+        selected.pop()
+    return [*required, *reversed(selected), last]
+
+
+async def _sol_ultra_candidates(configured, cloud_pool):
+    openrouter, gemini = {}, {}
+    for item in configured:
+        if item["provider"] == "openrouter":
+            openrouter.setdefault(item["api_key"], item)
+        elif item["provider"] == "gemini":
+            gemini.setdefault(item["api_key"], item)
+    ranked = ()
+    if openrouter:
+        # The periodic refresh normally warms this cache. Bound a cold request's
+        # catalog wait separately from each inference candidate's token deadline.
+        try:
+            async with asyncio.timeout(_SOL_ULTRA_COLD_WAIT):
+                ranked = await get_live_sol_ultra_models(cloud_pool=cloud_pool)
+        except TimeoutError:
+            pass
+    selected = [*ranked[:_SOL_ULTRA_DIRECT_MODELS], SolUltraModel(_SOL_ULTRA_FREE_ROUTER, 200_000)]
+    candidates = [
+        {**config, "model": model.id, "resolved_model": model.id, "context_length": model.context_length}
+        for model in selected for config in openrouter.values()
+    ]
+    for config in gemini.values():
+        catalog = cloud_model_catalog(config, allow_network=False)
+        # Reviewed presets are the cold-start fallback. New models require a
+        # live catalog intersected with Google's own free pricing documentation.
+        eligible = set(catalog.models) if catalog.source in {"live", "cached"} else set(_SOL_ULTRA_FLASH)
+        fast = [model for model in _SOL_ULTRA_FLASH if model in eligible]
+        other = sorted(model for model in eligible - set(fast) if model.startswith("gemini-")
+                       and ("flash" in model or "pro" in model))
+        for model in (*fast, *other[:1]):
+            context = SOL_ULTRA_CONTEXT if model in _SOL_ULTRA_FLASH else 128_000
+            candidates.append({**config, "model": model, "resolved_model": model, "context_length": context})
+    return candidates
 
 
 def _ordered_providers(providers, mode, *, flagship=False):
@@ -206,9 +396,9 @@ def _status_failure(status, *, model_unavailable=False, retry_after=""):
     if status == 429:
         return CloudFailure("its rate limit or free quota was reached", cooldown=_rate_limit_wait(retry_after))
     if status == 402:
-        return CloudFailure("the provider requested billing or credits", cooldown=_BILLING_WAIT)
+        return CloudFailure("the provider requested billing or credits", cooldown=_BILLING_WAIT, status=status)
     if status in {401, 403}:
-        return CloudFailure("the API key or free-tier access was rejected")
+        return CloudFailure("the API key or free-tier access was rejected", status=status)
     if 300 <= status < 400:
         return CloudFailure("the endpoint redirected")
     if status >= 500:
@@ -338,6 +528,8 @@ async def _stream_provider(config, messages, temperature, *, pool=None):
         payload["temperature"] = temperature
     if not native:
         payload["model"] = config["model"]
+    if provider == "openrouter" and "context_length" in config:
+        payload["provider"] = {"sort": "latency", "max_price": {"prompt": 0, "completion": 0, "request": 0, "image": 0}}
     limit_parameter = "max_completion_tokens" if provider == "groq" else "max_tokens"
     payload[limit_parameter] = _MAX_TOKENS
     try:
@@ -375,29 +567,43 @@ async def _stream_provider(config, messages, temperature, *, pool=None):
 async def stream_cascade(messages, providers, local_stream, *, mode, private, allow_cloud, temperature=0.6,
                          local_model="", secret_values=(), cloud_attempt=None,
                          cloud_pool: CloudHTTPPool | None = None) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
-    """Yield route/token/reset/warning/done events. The caller owns privacy assessment and local prompting."""
+    """Yield route, progress and output events. The caller owns privacy assessment and local prompting."""
+    sol_ultra = mode == "sol-ultra"
     candidates = []
     if private is False and allow_cloud is True and isinstance(mode, str) and mode in _MODES:
         candidates = _ordered_providers(providers, mode, flagship=cloud_pool is not None)
     hidden = {secret for secret in secret_values if isinstance(secret, str) and secret}
     hidden.update(item["api_key"] for item in candidates)
     redactor = SecretRedactor(hidden)
-    public = _public_input(messages, redactor) if candidates else None
+    public = _public_input(messages, redactor, sol_ultra=sol_ultra) if candidates else None
     providers_present = {candidate["provider"] for candidate in candidates}
-    if (cloud_pool is None and public is not None and "huggingface" not in providers_present and providers_present & _PREFERRED_WITHOUT_GROQ
-            and providers_present - _PREFERRED_WITHOUT_GROQ):
+    if sol_ultra and public is not None:
+        candidates = await _sol_ultra_candidates(candidates, cloud_pool)
+    elif (cloud_pool is None and public is not None and "huggingface" not in providers_present
+            and providers_present & _PREFERRED_WITHOUT_GROQ and providers_present - _PREFERRED_WITHOUT_GROQ):
+        if "groq" in providers_present:
+            yield progress("provider.catalog", "Checking Groq model availability...")
         await _prefer_groq_alternatives(candidates)
     attempt = cloud_attempt or (partial(_stream_provider, pool=cloud_pool) if cloud_pool is not None else _stream_provider)
     deferred = set()
+    rejected_keys = set()
     pending: deque[tuple[dict[str, Any], str | None]] = deque((candidate, None) for candidate in candidates if public is not None)
     while pending:
         candidate, replacement = pending.popleft()
         provider = candidate["provider"]
-        scope = candidate["endpoint"] if provider == "custom" else provider
-        if scope in deferred or (cloud_pool is not None and cloud_pool.cooling_down(scope)):
+        if sol_ultra and (provider, candidate["api_key"]) in rejected_keys:
             continue
-        selected = replacement or (candidate["resolved_model"] if "resolved_model" in candidate
-                                   else await asyncio.to_thread(resolve_cloud_model, candidate))
+        scope = candidate["endpoint"] if provider == "custom" else provider
+        model_scope = f"{scope}:{candidate['model']}" if sol_ultra and provider == "openrouter" else scope
+        if (model_scope in deferred or scope in deferred or (cloud_pool is not None
+                and (cloud_pool.cooling_down(scope) or cloud_pool.cooling_down(model_scope)))):
+            continue
+        label = CLOUD_PRESETS[provider]["label"]
+        if replacement is None and "resolved_model" not in candidate:
+            yield progress("provider.catalog", f"Checking {label} model availability...")
+            selected = await asyncio.to_thread(resolve_cloud_model, candidate)
+        else:
+            selected = replacement or candidate["resolved_model"]
         if selected is None:
             yield "warning", {"message": "The provider catalog offers no verified free model. Trying the next route."}
             continue
@@ -408,16 +614,36 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
         if cloud_pool is not None and cloud_pool.cooling_down(scope):
             continue
         route = {"provider": provider, "label": CLOUD_PRESETS[provider]["label"], "model": candidate["model"]}
+        request_messages = public
+        if sol_ultra:
+            context_length = candidate["context_length"]
+            request_messages = _fit_sol_context(public, context_length)
+            if request_messages is None:
+                continue
+            route["context_length"] = context_length
         yield "route", route
+        if provider == "gemini":
+            label = "Google Gemini Flash" if "flash" in selected.casefold() else "Google Gemini"
+        yield progress("provider.connect", f"Connecting to {label}...")
         redact = SafeStream(redactor)
         exposed = False
         first_token = None
+        prefix = ""
+        first_token_deadline = SOL_ULTRA_FIRST_TOKEN_TIMEOUT if sol_ultra else _PROVIDER_TIMEOUT
         try:
             started = time.monotonic()
-            async with asyncio.timeout(_PROVIDER_TIMEOUT):
-                async with aclosing(attempt(candidate, public, float(max(0.0, min(1.0, temperature))))) as stream:
+            event_loop = asyncio.get_running_loop()
+            finished_by = event_loop.time() + _PROVIDER_TIMEOUT
+            async with asyncio.timeout(first_token_deadline) as deadline:
+                async with aclosing(attempt(candidate, request_messages, float(max(0.0, min(1.0, temperature))))) as stream:
                     async for chunk in stream:
                         text = redact.push(chunk)
+                        if sol_ultra and first_token is None:
+                            if not text.strip():
+                                prefix = (prefix + text)[-1024:]
+                                continue
+                            text, prefix = prefix + text, ""
+                            deadline.reschedule(finished_by)
                         if text:
                             if first_token is None:
                                 first_token = time.monotonic() - started
@@ -426,26 +652,40 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
             remainder = redact.finish()
             if len(remainder) >= 8 and any(secret.startswith(remainder) for secret in redactor.values):
                 remainder = "[redacted]"
+            if sol_ultra and not exposed:
+                if not remainder.strip():
+                    raise CloudFailure("the provider returned no text")
+                first_token = time.monotonic() - started
+                remainder = prefix + remainder
             if remainder:
                 exposed = True
                 yield "token", {"content": remainder}
             if not exposed:
                 raise CloudFailure("the provider returned no text")
         except (CloudFailure, httpx.HTTPError, OSError) as exc:
+            yield progress("provider.connect", f"{label} could not finish the reply.", state="failed")
             if exposed:
+                if sol_ultra:
+                    raise CloudFailure(f"{label} could not finish the reply.") from None
                 yield "reset", {"provider": provider}
             if isinstance(exc, CloudFailure):
                 reason = str(exc)
                 if exc.cooldown:
-                    deferred.add(scope)
+                    cooldown_scope = model_scope if sol_ultra and exc.status != 402 else scope
+                    deferred.add(cooldown_scope)
                     if cloud_pool is not None:
-                        cloud_pool.defer(scope, exc.cooldown)
+                        cloud_pool.defer(cooldown_scope, exc.cooldown)
+                if sol_ultra and exc.status in {401, 403}:
+                    rejected_keys.add((provider, candidate["api_key"]))
             elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
                 reason = "the provider timed out"
+                if sol_ultra and provider == "openrouter":
+                    deferred.add(model_scope)
             else:
                 reason = "its response stream was interrupted"
             alternative = None
-            if isinstance(exc, CloudFailure) and exc.model_unavailable and replacement is None:
+            if not sol_ultra and isinstance(exc, CloudFailure) and exc.model_unavailable and replacement is None:
+                yield progress("provider.catalog", f"Looking for another {label} model...")
                 alternative = await asyncio.to_thread(resolve_cloud_model, candidate, replacement_for=selected)
             if alternative:
                 pending.appendleft((candidate, alternative))
@@ -459,6 +699,7 @@ async def stream_cascade(messages, providers, local_stream, *, mode, private, al
         yield "done", route
         return
     local = {"provider": "ollama", "label": "Local Ollama", "model": local_model}
+    yield progress("provider.local", "Using Local Ollama...")
     yield "route", local
     async with aclosing(local_stream()) as stream:
         async for token in stream:

@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
 from functools import cache, partial
 from pathlib import Path
@@ -38,7 +38,7 @@ from starlette.requests import HTTPConnection
 from starlette.types import Send
 
 from activity import Activities
-from agent import Approvals
+from agent import SOL_ULTRA_INSTRUCTIONS, Approvals
 from agents import connected_specs, plan_task, stage, swarm_events
 from backup import (
     MAX_BACKUP_BYTES,
@@ -47,6 +47,7 @@ from backup import (
     recover_interrupted_restore,
     restore_backup,
 )
+from chat_progress import progress, short_detail, sse
 from code_intel import CodeIndex, CodeIntelError
 from connections_hub import ConnectionError, ConnectionsHub
 from custom_skills import SETTING as CUSTOM_AGENTS_SETTING
@@ -61,9 +62,11 @@ from intent_router import (
     mcp_actions,
     repo_actions,
     studio_intent,
+    studio_progress,
 )
 from legacy_key_import import migrate_legacy_keys
-from llm_router import CloudHTTPPool, stream_cascade
+from live_data_agents import parse_stock_query, weather_location
+from llm_router import SOL_ULTRA_CONTEXT, CloudHTTPPool, stream_cascade
 from local_state import PROJECT_DIR, STATE_DIR, VOICE_MODEL
 from mcp_bridge import MCPBridge
 from ollama_client import (
@@ -100,6 +103,7 @@ from system_agents import (
     GROUPS,
     SystemAgents,
     SystemGroup,
+    SystemStep,
     analyze_screen_capture,
     capture_reference,
     choose_system_group,
@@ -118,7 +122,7 @@ REMEMBER = re.compile(r"^(?:/remember\s+|(?:please\s+)?remember that\s+)(.+)$", 
 HOSTS = {"127.0.0.1:8000", "localhost:8000"}
 SESSION_REQUIRED = {"detail": "Open SuperAI using its desktop shortcut to establish a local session.", "code": "session_required"}
 PHONE_SESSION_REQUIRED = {"detail": "Sign in with your SuperAI phone password.", "code": "remote_session_required"}
-RoutingMode = Literal["auto", "turbo", "offline"]
+RoutingMode = Literal["sol-ultra", "auto", "turbo", "offline"]
 
 
 async def browser_origin(request: HTTPConnection) -> tuple[str | None, PhonePeer | None]:
@@ -309,10 +313,6 @@ class WorkspaceExport(Input):
     paths: list[str] | None = Field(default=None, max_length=500)
 
 
-def sse(event, data):
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
 class EventStreamResponse(StreamingResponse):
     def __init__(self, events: AsyncGenerator[str, None]):
         self.events = events
@@ -370,16 +370,24 @@ async def chat_web_references(body, mode, private_thread, redactor, identifier) 
                           "The privacy firewall withheld a private or credential-bearing web query or URL."}
     if body.agent and (queries_allowed or urls):
         yield "stage", stage("Web Researcher", "running", "Retrieving requested public sources.")
-    regular: list[Awaitable[dict | list[dict]]] = [asyncio.to_thread(read_url, url) for url in urls]
     if queries_allowed and not body.deep_research:
-        regular.insert(0, asyncio.to_thread(search_web, query))
-    for result in await asyncio.gather(*regular, return_exceptions=True):
-        if isinstance(result, Exception):
-            logger.exception("Public reference request failed", exc_info=result,
-                             extra={"operation": "public_reference", "thread_id": identifier})
-            yield "warning", {"message": "A public reference could not be retrieved."}
-        else:
-            web.extend(result if isinstance(result, list) else [result])
+        display_query = short_detail(redactor.text(query))
+        yield progress("web-search", f"Searching the web for {display_query}…" if display_query else "Searching the web…")
+        try:
+            web.extend(await asyncio.to_thread(search_web, query))
+        except Exception:
+            logger.exception("Public search request failed", extra={"operation": "public_search", "thread_id": identifier})
+            yield "warning", {"message": "The public search could not be completed."}
+    if urls:
+        detail = "Reading the requested web source…" if len(urls) == 1 else f"Reading {len(urls)} requested web sources…"
+        yield progress("web-sources", detail)
+        for result in await asyncio.gather(*(asyncio.to_thread(read_url, url) for url in urls), return_exceptions=True):
+            if isinstance(result, Exception):
+                logger.exception("Public reference request failed", exc_info=result,
+                                 extra={"operation": "public_reference", "thread_id": identifier})
+                yield "warning", {"message": "A public reference could not be retrieved."}
+            else:
+                web.append(result)
     if queries_allowed and body.deep_research:
         async for event, payload in research_events(query, search_web, read_url):
             if event == "research_result":
@@ -394,12 +402,17 @@ async def chat_web_references(body, mode, private_thread, redactor, identifier) 
     yield "web_result", web
 
 
+def chat_identity(extensions, *, tools_active, mode):
+    persona = system_identity(extensions, tools_active=tools_active)
+    return persona + "\n\n" + SOL_ULTRA_INSTRUCTIONS if mode == "sol-ultra" else persona
+
+
 def build_prompt(settings, history, message, memory, sources, *, agent, deep_research=False, quarantined=False,
                  extensions=(), custom_agent=None):
     sources = [item for item in sources if "capture_path" not in item]
     # UTF-8 length gives tighter budgeting for mixed-script and code-heavy chats.
     budget = int((settings["num_ctx"] - (1400 if agent else 1100)) * 2.45)
-    persona = system_identity(extensions, tools_active=agent)
+    persona = chat_identity(extensions, tools_active=agent, mode=settings.get("routing_mode"))
     if settings["system_prompt"] != DEFAULT_SETTINGS["system_prompt"]:
         persona += f"\n\nUser's response preferences:\n{settings['system_prompt']}"
     if custom_agent is not None:
@@ -504,7 +517,14 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         application.state.approvals = Approvals()
         application.state.generation = asyncio.Lock()
         application.state.pulling = asyncio.Lock()
-        application.state.cloud_pool = CloudHTTPPool()
+        cloud_pool = CloudHTTPPool()
+        application.state.cloud_pool = cloud_pool
+        sol_catalog = None
+        if production_state and cascade_stream is stream_cascade:
+            sol_catalog = asyncio.create_task(
+                cloud_pool.refresh_sol_ultra_catalog(lambda: settings()["routing_mode"] == "sol-ultra"),
+                name="superai-sol-ultra-catalog",
+            )
         async def startup_backup():
             try:
                 await rolling_backup()
@@ -551,7 +571,13 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         try:
                             await application.state.ollama.close()
                         finally:
-                            await application.state.cloud_pool.aclose()
+                            try:
+                                if sol_catalog is not None:
+                                    sol_catalog.cancel()
+                                    with suppress(asyncio.CancelledError):
+                                        await sol_catalog
+                            finally:
+                                await cloud_pool.aclose()
             finally:
                 application.state.db.close()
                 for target in filter_targets:
@@ -964,6 +990,31 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
         config = application.state.db.update_settings({group.setting: body.enabled})
         return suite.state(group, config)
 
+    @application.post("/api/system-agents/diagnostics")
+    def quick_diagnostics():
+        async def generate(cancellation):
+            suite = application.state.system_agents
+            redactor = application.state.redactor
+            for group, action in ((GROUPS["network"], "network_diagnose"), (GROUPS["health"], "pc_health")):
+                if cancellation.cancelled:
+                    return
+                step = SystemStep(action=action)
+                async with aclosing(suite.events(
+                    group, step, "", application.state.approvals, settings, cancellation,
+                    lambda: False, redactor, offline=settings()["routing_mode"] == "offline",
+                )) as updates:
+                    async for event, payload in updates:
+                        if event == "approval_required":
+                            yield sse("diagnostic", {"group": group.name, "result": {"error": "This check requires review in Agent mode."}})
+                            break
+                        if event == "status":
+                            yield sse(event, redactor.data(payload))
+                        if event == "system_result":
+                            yield sse("diagnostic", {"group": group.name, "result": redactor.data(payload)})
+            yield sse("done", {})
+
+        return event_response(application, generate)
+
     @application.post("/api/stop")
     async def stop_all():
         subprocesses = application.state.workspace.cancel_all()
@@ -1300,6 +1351,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     if thread is None:
                         raise OllamaError("Conversation not found.")
                     if resume is None:
+                        yield sse(*progress("screen-capture", "Capturing the current screen…"))
                         screen = await application.state.system_agents.capture_screen(cancellation)
                         if screen.get("cancelled"):
                             return
@@ -1317,6 +1369,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         latest = db.get_interrupted_message(identifier, resume["id"])
                         if latest is None or latest["content"] != resume["content"] or not isinstance(image_path, str):
                             raise OllamaError("Only the latest interrupted screenshot analysis can be continued.")
+                        yield sse(*progress("screen-read", "Opening the saved screen capture…"))
                         try:
                             image = await asyncio.to_thread(application.state.workspace.read_capture, image_path)
                         except (OSError, WorkspaceError) as exc:
@@ -1326,6 +1379,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         if resume["content"]:
                             message += "\nContinue this unfinished local analysis:\n" + quarantine(resume["content"][-1200:])
                     yield sse("route", route)
+                    yield sse(*progress("screen-analysis", "Analyzing the screen capture on Local Ollama…"))
                     output = SafeStream(redactor)
                     initial_length = sum(map(len, parts))
                     async with aclosing(analyze_screen_capture(application.state.ollama, model, config, message, screen, redactor)) as events:
@@ -1333,7 +1387,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                             if event == "vision_model":
                                 route["model"] = payload["model"]
                                 yield sse("route", redactor.data(route))
-                            elif text := output.push(payload["content"]):
+                            elif event == "status":
+                                yield sse(event, redactor.data(payload))
+                            elif event == "token" and (text := output.push(payload["content"])):
                                 parts.append(text)
                                 yield sse("token", {"content": text})
                     if text := output.finish():
@@ -1358,11 +1414,73 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
 
         return event_response(application, generate)
 
+    async def studio_turn(thread, kind, message, model, config, *, private) -> AsyncGenerator[str, None]:
+        db = application.state.db
+        redactor = application.state.redactor
+        identifier = thread["id"]
+        mode = config["routing_mode"]
+        if kind in {"clock", "weather", "stocks"}:
+            yield sse("route", {"provider": "studio-data", "label": "Live Data", "mode": mode,
+                                "privacy_lock": private, "private_locked": bool(thread["private_locked"])})
+            if kind == "clock" or (not private and mode != "offline"):
+                location = ""
+                if kind == "weather":
+                    candidate = weather_location(message, config["weather_location"])
+                    if not sensitive_text(candidate, redactor):
+                        location = short_detail(redactor.text(candidate))
+                stock_request = parse_stock_query(message) if kind == "stocks" else None
+                hours = stock_request.hours if stock_request else None
+                if hours is not None and not 1 <= hours <= 48:
+                    yield sse(*progress("stock-range", "Checking the requested market time range…"))
+                else:
+                    yield sse(*studio_progress(kind, location=location,
+                                               stock_movers=not stock_request or not stock_request.symbols))
+            else:
+                yield sse(*progress("live-data-privacy", "Checking privacy and network access for this lookup…"))
+            reply = await studio_data(kind, message, config, private=private)
+        else:
+            yield sse(*studio_progress(kind))
+            reply = {
+                "tiktok": "Open Studio to add photos and create a vertical video.",
+                "nature": "Open Studio to choose an ambient soundscape and video length.",
+                "photo": "Open Studio to add a photo and choose your edits.",
+                "redesign": "Open Studio to add a photo and enter your redesign brief.",
+            }[kind]
+            yield sse("studio", {"kind": kind})
+        db.add_message(identifier, "user", message, model)
+        saved = db.add_message(identifier, "assistant", redactor.text(reply))
+        if thread["title"] == "New chat":
+            db.update_thread(identifier, " ".join(message.split())[:75])
+        yield sse("token", {"content": saved["content"]})
+        yield sse("done", {"message": saved})
+
+    def memory_turn(thread, message, model, mode, fact):
+        if not fact or len(fact) > 4000:
+            yield sse("error", {"message": "Save up to 4,000 characters per memory."})
+            return
+        yield sse(*progress("memory-save", "Saving a memory on this computer…"))
+        db = application.state.db
+        identifier = thread["id"]
+        db.add_memory(fact)
+        db.add_message(identifier, "user", message, model)
+        confirmation = "Saved to long-term memory. You can review it in Memory."
+        saved = db.add_message(identifier, "assistant", confirmation)
+        if thread["title"] == "New chat":
+            db.update_thread(identifier, " ".join(message.split())[:75])
+        yield sse("route", {"provider": "ollama", "label": "Local memory", "model": model,
+                            "privacy_lock": True, "private_locked": bool(thread["private_locked"]),
+                            "cloud_override": bool(thread["cloud_override"]),
+                            "mode": mode, "reason": "Memory is stored locally."})
+        yield sse("token", {"content": confirmation})
+        yield sse("done", {"message": saved})
+
     def chat_stream(identifier: str, body: Chat, *, resume_id: int | None = None):
         thread_or_404(identifier)
         config = settings()
         model = validate_model(body.model or config["model"])
-        mode = body.routing_mode or config["routing_mode"]
+        mode = "offline" if config["routing_mode"] == "offline" else body.routing_mode or config["routing_mode"]
+        config["routing_mode"] = mode
+        public_context = SOL_ULTRA_CONTEXT if mode == "sol-ultra" else max(8192, config["num_ctx"])
 
         async def generate(cancellation):
             db = application.state.db
@@ -1373,6 +1491,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             if current is None:
                 yield sse("error", {"message": "Conversation not found."})
                 return
+            yield sse(*progress("chat-route", "Choosing a route for this request…"))
             thread_private = bool(current["private_locked"])
             cloud_override = bool(current["cloud_override"])
 
@@ -1400,42 +1519,14 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
             ) else None
             if selected_studio is not None:
                 private = thread_private or bool(current.get("quarantined")) or sensitive_text(private_input, redactor)
-                if selected_studio in {"clock", "weather", "stocks"}:
-                    yield sse("route", {"provider": "studio-data", "label": "Live Data", "mode": mode,
-                                        "privacy_lock": private, "private_locked": thread_private})
-                    reply = await studio_data(selected_studio, message, config | {"routing_mode": mode}, private=private)
-                else:
-                    reply = {
-                        "tiktok": "Open Studio to add photos and create a vertical video.",
-                        "nature": "Open Studio to choose an ambient soundscape and video length.",
-                        "photo": "Open Studio to add a photo and choose your edits.",
-                        "redesign": "Open Studio to add a photo and enter your redesign brief.",
-                    }[selected_studio]
-                    yield sse("studio", {"kind": selected_studio})
-                db.add_message(identifier, "user", message, model)
-                saved = db.add_message(identifier, "assistant", redactor.text(reply))
-                if current["title"] == "New chat":
-                    db.update_thread(identifier, " ".join(message.split())[:75])
-                yield sse("token", {"content": redactor.text(reply)})
-                yield sse("done", {"message": saved})
+                async with aclosing(studio_turn(current, selected_studio, message, model, config | {"routing_mode": mode},
+                                               private=private)) as studio_events:
+                    async for frame in studio_events:
+                        yield frame
                 return
             if remember:
-                fact = remember[1].strip()
-                if not fact or len(fact) > 4000:
-                    yield sse("error", {"message": "Save up to 4,000 characters per memory."})
-                    return
-                db.add_memory(fact)
-                db.add_message(identifier, "user", message, model)
-                confirmation = "Saved to long-term memory. You can review it in Memory."
-                saved = db.add_message(identifier, "assistant", confirmation)
-                if current["title"] == "New chat":
-                    db.update_thread(identifier, " ".join(message.split())[:75])
-                yield sse("route", {"provider": "ollama", "label": "Local memory", "model": model,
-                                    "privacy_lock": True, "private_locked": thread_private,
-                                    "cloud_override": cloud_override,
-                                    "reason": "Memory is stored locally.", "mode": mode})
-                yield sse("token", {"content": confirmation})
-                yield sse("done", {"message": saved})
+                for frame in memory_turn(current, message, model, mode, remember[1].strip()):
+                    yield frame
                 return
             if application.state.generation.locked():
                 yield sse("error", {"message": "SuperAI runs one generation at a time. Stop the other response or let it finish."})
@@ -1486,6 +1577,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     legacy_quarantine = bool(current.get("quarantined") or any(
                         item.get("url") for entry in history for item in entry.get("sources", [])))
                     if body.agent and system_group is None:
+                        yield sse(*progress("document-search", "Looking for relevant passages in this chat…"))
                         yield sse("stage", stage("File & RAG", "running", "Finding relevant passages in this chat."))
                     fresh_context = cloud_override and mode != "offline" and not body.agent and not sensitive_text(private_input, redactor)
                     local = db.retrieve(identifier, message, limit=5) if prior_reply is None and not fresh_context and system_group is None else []
@@ -1522,7 +1614,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 if event == "web_result":
                                     web = payload
                                 else:
-                                    yield sse(event, payload)
+                                    yield sse(event, redactor.data(payload))
                     if web or legacy_quarantine:
                         db.quarantine_thread(identifier)
                     quarantined = bool(web or legacy_quarantine)
@@ -1576,6 +1668,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                     if system_group is not None:
                         state = suite.state(system_group, settings())
                         enabled = state["enabled"] and state["available"] and (mode != "offline" or system_group.name != "browser")
+                        if enabled:
+                            yield sse(*progress("ollama", "Using Local Ollama…"))
                         choice = await prepare_local() if enabled else LocalModelChoice(model, requested_context)
                         route = {**route, "model": choice.model}
                         yield sse("route", {**route, **privacy_status(), "reason": f"{system_group.label} runs locally.",
@@ -1585,6 +1679,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         agent_stream = system_agent_events(suite, system_group, ollama, choice.model, config, message,
                             application.state.approvals, settings, cancellation, lock_thread, redactor, offline=mode == "offline")
                     elif wants_agent and (not quarantined or defense_tool is not None):
+                        if defense_tool is not None:
+                            yield sse(*progress("defensive-agent", "Engaging the defensive research tools…"))
+                        yield sse(*progress("ollama", "Using Local Ollama…"))
                         choice = await prepare_local()
                         route = {**route, "model": choice.model}
                         messages = local_messages(agent=True)
@@ -1610,8 +1707,9 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                         if mcp_specs:
                             roles.append("MCP Tools")
                         yield sse("stage", stage("Planner", "running", "Preparing the task steps."))
+                        yield sse(*progress("planning", "Preparing the task steps on Local Ollama…"))
                         plan = await plan_task(ollama, choice.model, message, config, roles,
-                                               identity_prompt=system_identity(extensions, tools_active=True))
+                                               identity_prompt=chat_identity(extensions, tools_active=True, mode=mode))
                         yield sse("plan", {"steps": redactor.data(plan.steps)})
                         yield sse("stage", stage("Planner", "done", "Task plan ready."))
                         agent_stream = swarm_events(ollama, application.state.workspace,
@@ -1657,7 +1755,7 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                             allow_cloud = not (thread_private and not cloud_override) and (
                                 not decision.exclude_local_context or cloud_override)
                             if providers and allow_cloud:
-                                public_config = {**DEFAULT_SETTINGS, "num_ctx": max(8192, requested_context)}
+                                public_config = {**DEFAULT_SETTINGS, "routing_mode": mode, "num_ctx": public_context}
                                 public_history = [] if decision.exclude_local_context else [item for item in history if item.get("cloud_safe")]
                                 public_sources = [item for item in sources if item.get("external")]
                                 public_extensions = (active_extensions([], offline=False, workspace_runner=os.name == "nt")
@@ -1675,7 +1773,8 @@ def create_app(state_dir=STATE_DIR, ollama_factory: Callable[[], Ollama] = Ollam
                                 route = payload
                                 if route.get("provider") == "ollama":
                                     choice = await prepare_local()
-                                    route = {**route, "model": choice.model, "fallback_reason": choice.fallback_reason}
+                                    route = {**route, "model": choice.model, "fallback_reason": choice.fallback_reason,
+                                             "context_length": choice.context}
                                 reason = decision.reason
                                 if thread_private and not cloud_override:
                                     reason = "This private thread stays on Local Ollama."

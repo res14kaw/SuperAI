@@ -60,9 +60,15 @@ def exercise_studio(origin: str, token: str, photos: list[Path]) -> None:
             dialog.get_by_label("Photos (1–5)").set_input_files(photos)
             dialog.get_by_label("Duration (seconds)").fill("10")
             dialog.get_by_label("Narration script (optional)").fill("Take a closer look. Three scenes make one vivid story.")
-            dialog.get_by_role("button", name="Render video").click()
+            with page.expect_response(lambda response: "/api/studio/jobs/" in response.url and response.url.endswith("/events")) as activity:
+                dialog.get_by_role("button", name="Render video").click()
+            assert "text/event-stream" in activity.value.headers["content-type"]
             player = page.locator("#workbench-media video")
             expect(player).to_be_visible(timeout=30000)
+            frames = activity.value.text()
+            assert '"step": "studio.prepare"' in frames
+            assert "Mixing original audio and checking the rendered video" in frames
+            assert "event: result" in frames
             for _ in range(40):
                 playback = player.evaluate("""element => ({
                     ready: element.readyState, source: element.getAttribute('src'),

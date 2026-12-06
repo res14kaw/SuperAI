@@ -34,13 +34,25 @@ from pypdf.generic import (
 from starlette.requests import ClientDisconnect
 from starlette.websockets import WebSocket
 
-from agent import Approvals, Step, coding_events, parse_model_output
+from agent import (
+    SOL_ULTRA_INSTRUCTIONS,
+    Approvals,
+    Step,
+    coding_events,
+    parse_model_output,
+)
 from app import create_app
 from connections_hub import ConnectionsHub
 from database import DEFAULT_SETTINGS, Database, open_database
 from identity import SYSTEM_IDENTITY
 from intent_router import studio_intent
-from llm_router import CloudFailure, stream_cascade
+from llm_router import (
+    SOL_ULTRA_FIRST_TOKEN_TIMEOUT,
+    CloudFailure,
+    CloudHTTPPool,
+    get_live_sol_ultra_models,
+    stream_cascade,
+)
 from model_download import assemble, fetch_segment
 from ollama_client import DEFAULT_MODEL, LocalModelChoice, Ollama, OllamaError
 from privacy import RedactingLogFilter, SafeStream, SecretRedactor, sensitive_text
@@ -60,6 +72,13 @@ def events(response):
     """Decode the SSE frames collected by the ASGI transport."""
     return [(frame[0].removeprefix("event: "), json.loads(frame[1].removeprefix("data: ")))
             for block in response.text.strip().split("\n\n") if (frame := block.splitlines())]
+
+
+def sol_catalog_row(model, context=1_000_000, **fields):
+    return {"id": model, "context_length": context, "is_open_weight": True,
+            "pricing": {"prompt": "0", "completion": "0"},
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+            "endpoints": ["/api/v1/chat/completions"], "top_provider": {"context_length": context}} | fields
 
 
 class FakeOllama(Ollama):
@@ -405,6 +424,29 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assistant["id"], result["resume_id"])
         self.assertTrue(assistant["interrupted"])
 
+    async def test_progress_reports_actual_public_search_and_hides_withheld_query(self):
+        thread = await self.make_thread()
+        public_query = "AAPL share price"
+        result = {"title": "Market data fixture", "url": "https://example.com/markets", "content": "Closing price."}
+        with patch("app.search_web", return_value=[result]) as search:
+            searched = await self.client.post(thread + "/chat", json={"message": "Summarize that price", "web_query": public_query})
+            search.assert_called_once_with(public_query)
+            search_sequential = events(searched)
+            run = next(i for i, (event, data) in enumerate(search_sequential)
+                       if event == "status" and data["step"] == "web-search")
+            self.assertEqual(search_sequential[run][1]["type"], "status")
+            self.assertIn(public_query, search_sequential[run][1]["detail"])
+            self.assertLess(run, next(i for i, (event, _) in enumerate(search_sequential) if event == "sources"))
+
+            search.reset_mock()
+            credential = "ghp_only_a_fixture_value_12345678"
+            withheld = await self.client.post(thread + "/chat", json={
+                "message": "Give me a brief greeting.", "web_query": "password=" + credential,
+            })
+            self.assertFalse(any(event == "status" and data["step"] == "web-search" for event, data in events(withheld)))
+            self.assertNotIn(credential, withheld.text)
+            search.assert_not_called()
+
     async def test_studio_photo_routes_keep_uploads_private_and_serve_media(self):
         source = BytesIO()
         Image.new("RGB", (80, 100), "#1c6486").save(source, format="PNG")
@@ -419,12 +461,19 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         job = (await self.client.get(path)).json()
         self.assertEqual(job["state"], "done", job)
         self.assertEqual(job["details"]["width"], 1080)
+        activity = await self.client.get(path + "/events")
+        self.assertIn("text/event-stream", activity.headers["content-type"])
+        frames = events(activity)
+        self.assertEqual([payload["step"] for kind, payload in frames if kind == "status"],
+                         ["studio.queued", "studio.prepare"])
+        self.assertEqual(frames[-1], ("result", job))
         served = await self.client.get(job["output"], headers={"Range": "bytes=0-9"})
         self.assertEqual(served.status_code, 206)
         self.assertEqual(served.headers["content-type"], "image/jpeg")
         self.assertEqual(len(served.content), 10)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1:8000") as visitor:
             self.assertEqual((await visitor.get(job["output"])).status_code, 403)
+            self.assertEqual((await visitor.get(path + "/events")).status_code, 403)
 
     async def test_stop_cancels_a_studio_job_without_publishing_output(self):
         source = BytesIO()
@@ -988,6 +1037,58 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(error["reply"]["interrupted"])
         self.assertEqual(error["reply"]["content"], "")
 
+    async def test_sol_ultra_is_default_and_preserves_offline_and_private_routing(self):
+        result = await self.client.get("/api/settings")
+        self.assertEqual(result.json()["routing_mode"], "sol-ultra")
+        thread = await self.make_thread()
+        thread_id = int(thread.rsplit("/", 1)[-1])
+        self.app.state.db.lock_private_thread(thread_id)
+        with patch.object(self.app.state.connections, "cloud_providers") as providers:
+            private = await self.client.post(thread + "/chat", json={"message": "Explain binary search."})
+            private_route = next(data for kind, data in events(private) if kind == "route")
+            self.assertEqual(private_route["provider"], "ollama")
+            self.assertTrue(private_route["private_locked"])
+            self.assertEqual(private_route["mode"], "sol-ultra")
+            result = await self.client.patch("/api/settings", json={"routing_mode": "offline"})
+            self.assertEqual(result.json()["routing_mode"], "offline")
+            plain = await self.make_thread()
+            offline = await self.client.post(plain + "/chat", json={"message": "Give me a friendly greeting."})
+            offline_route = next(data for kind, data in events(offline) if kind == "route")
+            self.assertEqual(offline_route["provider"], "ollama")
+            self.assertEqual(offline_route["mode"], "offline")
+            providers.assert_not_called()
+        result = await self.client.patch("/api/settings", json={"routing_mode": "sol-ultra"})
+        self.assertEqual(result.json()["routing_mode"], "sol-ultra")
+
+    async def test_sol_ultra_public_chat_uses_selected_model_and_workbench_prompt(self):
+        model = "nvidia/nemotron-3-ultra-demo-rotation:free"
+        provider = {"provider": "openrouter", "model": "openrouter/free", "api_key": "fixture_openrouter_key",
+                    "free_plan_confirmed": True}
+        attempts = []
+
+        async def attempt(config, messages, _temperature, *, pool=None):
+            self.assertIs(pool, self.app.state.cloud_pool)
+            self.assertIn(SOL_ULTRA_INSTRUCTIONS, messages[0]["content"])
+            attempts.append(config["model"])
+            yield "Use a deque for efficient removal from the front. "
+            raise httpx.ReadError("Test interruption")
+
+        thread = await self.make_thread()
+        with (patch.object(self.app.state.connections, "cloud_providers", return_value=[provider]),
+              patch("llm_router._fetch_sol_ultra_catalog", return_value={"data": [sol_catalog_row(model)]}),
+              patch("llm_router._stream_provider", new=attempt)):
+            response = await self.client.post(thread + "/chat", json={"message": "Explain a queue implementation in Python."})
+        frames = events(response)
+        route = next(data for kind, data in frames if kind == "route")
+        self.assertEqual((route["mode"], route["provider"], route["model"], route["context_length"]),
+                         ("sol-ultra", "openrouter", model, 1_000_000))
+        self.assertEqual(attempts, [model])
+        self.assertFalse(any(kind == "reset" for kind, _ in frames))
+        reply = (await self.client.get(thread)).json()["messages"][-1]
+        self.assertTrue(reply["interrupted"])
+        self.assertTrue(reply["content"].startswith("Use a deque for efficient removal"))
+        self.assertNotIn("Test interruption", response.text)
+
     async def test_public_cloud_failover_and_local_fallback_preserve_provenance(self):
         groq = {"id": "groq-fixture", "provider": "groq", "label": "Groq", "api_key": "gsk_fixture_test_fake_key",
                 "model": "openai/gpt-oss-120b", "priority": 1, "free_plan_confirmed": True}
@@ -1017,12 +1118,12 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 await client.get("/auth", params={"token": token})
                 thread = (await client.post("/api/threads", json={})).json()["id"]
                 path = f"/api/threads/{thread}/chat"
-                result = await client.post(path, json={"message": "Explain a public sorting algorithm."})
+                result = await client.post(path, json={"message": "Explain a public sorting algorithm.", "routing_mode": "auto"})
                 first = events(result)
                 self.assertEqual([data["provider"] for event, data in first if event == "route"], ["groq", "openrouter"])
                 self.assertTrue(any(event == "reset" for event, _ in first))
                 self.assertEqual(first[-1][1]["message"]["content"], "Public cloud answer")
-                followup = await client.post(path, json={"message": "Explain why the design is useful."})
+                followup = await client.post(path, json={"message": "Explain why the design is useful.", "routing_mode": "auto"})
                 self.assertEqual([data["provider"] for event, data in events(followup) if event == "route"], ["groq", "openrouter", "ollama"])
                 self.assertTrue(any(message["content"] == "Public cloud answer" for message in attempts[-1][1]))
                 snapshot = (await client.get(f"/api/threads/{thread}")).json()["messages"]
@@ -1059,7 +1160,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(hub, "cloud_providers", return_value=[provider]), patch.object(hub, "list", return_value=extensions):
                 thread_id = (await client.post("/api/threads", json={})).json()["id"]
                 thread = f"/api/threads/{thread_id}"
-                public = await client.post(f"{thread}/chat", json={"message": "Can an email extension run with a local model?"})
+                public = await client.post(f"{thread}/chat", json={"message": "Can an email extension run with a local model?", "routing_mode": "auto"})
                 route = next(body for event, body in events(public) if event == "route")
                 self.assertEqual(route["provider"], "openrouter")
                 self.assertFalse(route["private_locked"])
@@ -1084,7 +1185,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(response.json()["thread"]["cloud_override"])
                 self.assertTrue(response.json()["thread"]["private_locked"])
                 followup = "Explain an efficient sorting algorithm."
-                unlocked = await client.post(f"{thread}/chat", json={"message": followup})
+                unlocked = await client.post(f"{thread}/chat", json={"message": followup, "routing_mode": "auto"})
                 route = next(body for event, body in events(unlocked) if event == "route")
                 self.assertEqual(route["provider"], "openrouter")
                 self.assertTrue(route["cloud_override"])
@@ -1093,7 +1194,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 for value in (past, memory, custom, "Gmail", "Google Calendar"):
                     self.assertNotIn(value, json.dumps(attempts[-1]))
 
-                protected = await client.post(f"{thread}/chat", json={"message": "Read my personal calendar."})
+                protected = await client.post(f"{thread}/chat", json={"message": "Read my personal calendar.", "routing_mode": "auto"})
                 self.assertEqual(next(body["provider"] for event, body in events(protected) if event == "route"), "ollama")
                 self.assertEqual(len(attempts), 2)
 
@@ -1296,6 +1397,157 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("NameError" in item["content"] for payload in self.ollama.payloads for item in payload["messages"]))
 
 
+class SolUltraTests(unittest.IsolatedAsyncioTestCase):
+    ULTRA = "nvidia/nemotron-3-ultra-rotating:free"
+    INKLING = "thinkingmachines/inkling-new:free"
+    SUPER_VL = "nvidia/nemotron-3.5-super-vl-rotating:free"
+    GEMMA = "google/gemma-4-31b-rotating:free"
+
+    async def asyncSetUp(self):
+        self.pool = CloudHTTPPool()
+        self.addAsyncCleanup(self.pool.aclose)
+        self.openrouter = {"provider": "openrouter", "model": "openrouter/free", "api_key": "fixture_openrouter_key",
+                           "free_plan_confirmed": True}
+        self.gemini = {"provider": "gemini", "model": "gemini-3.8-flash", "api_key": "fixture_gemini_key",
+                       "free_plan_confirmed": True}
+
+    @staticmethod
+    async def local_reply():
+        yield "Local fallback answer."
+
+    def run_router(self, attempt, **changes):
+        options = {"mode": "sol-ultra", "private": False, "allow_cloud": True,
+                   "cloud_pool": self.pool, "cloud_attempt": attempt, "local_model": "llama3.2:3b"} | changes
+        message = options.pop("message", "Explain binary search.")
+        providers = options.pop("providers", [self.openrouter])
+        return stream_cascade([{"role": "user", "content": message}], providers, self.local_reply, **options)
+
+    async def test_sol_ultra_discovers_ranks_and_refreshes_catalog_models(self):
+        rows = [sol_catalog_row(self.GEMMA, 262_144), sol_catalog_row(self.SUPER_VL),
+                sol_catalog_row(self.INKLING), sol_catalog_row(self.ULTRA, 1_048_576),
+                sol_catalog_row("other/short:free", 255_999),
+                sol_catalog_row("other/restricted:free", top_provider={"context_length": 131_072}),
+                sol_catalog_row("other/retired:free", active=False),
+                sol_catalog_row("other/paid:free", pricing={"prompt": "0", "completion": "0.001"}),
+                sol_catalog_row("other/extra-fee:free", pricing={"prompt": "0", "completion": "0", "request": "0.01"}),
+                sol_catalog_row("other/image-only:free", architecture={"input_modalities": ["text"],
+                                                                         "output_modalities": ["image"]}),
+                sol_catalog_row("other/incomplete:free", pricing={"prompt": "0"}),
+                sol_catalog_row("other/invalid-context:free", context_length="1000000"), None]
+        new_row = sol_catalog_row("other/replacement-new:free", 512_000)
+        responses = iter([rows, [new_row]])
+        clock = 100.0
+        requested = []
+
+        def catalog(request):
+            requested.append(request)
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.path, "/api/v1/models")
+            self.assertEqual(request.headers["Host"], "openrouter.ai")
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(request.content, b"")
+            return httpx.Response(200, json={"data": next(responses)})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(catalog)) as client:
+            with (patch("llm_router._resolve_public", return_value=["8.8.8.8"]),
+                  patch("llm_router.time", SimpleNamespace(monotonic=lambda: clock)),
+                  patch.object(self.pool, "client", return_value=client)):
+                models = await get_live_sol_ultra_models(cloud_pool=self.pool)
+                self.assertEqual([model.id for model in models], [self.ULTRA, self.INKLING, self.SUPER_VL, self.GEMMA])
+                self.assertEqual([model.context_length for model in models], [1_000_000, 1_000_000, 1_000_000, 262_144])
+                clock += 15 * 60 - 1
+                self.assertEqual(await get_live_sol_ultra_models(cloud_pool=self.pool), models)
+                self.assertEqual(len(requested), 1)
+                clock += 1
+                replacement = await get_live_sol_ultra_models(cloud_pool=self.pool)
+                self.assertEqual([(model.id, model.context_length) for model in replacement], [(new_row["id"], 512_000)])
+                self.assertEqual(len(requested), 2)
+
+    async def test_sol_ultra_moves_on_when_first_visible_token_is_late(self):
+        self.assertEqual(SOL_ULTRA_FIRST_TOKEN_TIMEOUT, 3.5)
+        attempts = []
+        slow_closed = asyncio.Event()
+
+        async def attempt(provider, _messages, _temperature):
+            model = provider["model"]
+            attempts.append(model)
+            if model == self.ULTRA:
+                try:
+                    yield " \n"
+                    await asyncio.Future()
+                finally:
+                    slow_closed.set()
+            else:
+                self.assertTrue(slow_closed.is_set())
+                yield "Answer from the next model."
+
+        with (patch("llm_router._fetch_sol_ultra_catalog", return_value={"data": [sol_catalog_row(self.INKLING),
+                                                                               sol_catalog_row(self.ULTRA)]}),
+              patch("llm_router.SOL_ULTRA_FIRST_TOKEN_TIMEOUT", 0.05)):
+            async with asyncio.timeout(2):
+                frames = [frame async for frame in self.run_router(attempt)]
+        self.assertEqual(attempts, [self.ULTRA, self.INKLING])
+        self.assertEqual([item["context_length"] for kind, item in frames if kind == "route"], [1_000_000, 1_000_000])
+        self.assertEqual("".join(item["content"] for kind, item in frames if kind == "token"), "Answer from the next model.")
+        self.assertFalse(any(kind == "reset" for kind, _ in frames))
+        self.assertEqual(frames[-1][0], "done")
+
+    async def test_sol_ultra_preserves_visible_prefix_when_the_stream_breaks(self):
+        attempts = []
+        frames = []
+
+        async def attempt(provider, _messages, _temperature):
+            attempts.append(provider["model"])
+            yield "Visible text before the disconnect. "
+            raise httpx.ReadError("private upstream transport detail")
+
+        with (patch("llm_router._fetch_sol_ultra_catalog", return_value={"data": [sol_catalog_row(self.ULTRA)]}),
+              self.assertRaises(CloudFailure) as failed):
+            async for frame in self.run_router(attempt):
+                frames.append(frame)
+        self.assertEqual(attempts, [self.ULTRA])
+        self.assertEqual("".join(item["content"] for kind, item in frames if kind == "token"), "Visible text before the disconnect. ")
+        self.assertFalse(any(kind == "reset" for kind, _ in frames))
+        self.assertNotIn("private upstream", str(failed.exception))
+
+    async def test_sol_ultra_cascades_to_free_router_gemini_then_local(self):
+        attempts = []
+
+        async def unavailable(provider, _messages, _temperature):
+            attempts.append(provider["model"])
+            raise CloudFailure("its endpoint is unavailable")
+            yield ""
+
+        gemini_catalog = SimpleNamespace(source="live", models=("gemini-3.8-flash",))
+        with (patch("llm_router._fetch_sol_ultra_catalog", return_value={"data": [sol_catalog_row(self.ULTRA)]}),
+              patch("llm_router.cloud_model_catalog", return_value=gemini_catalog)):
+            frames = [frame async for frame in self.run_router(unavailable, providers=[self.gemini, self.openrouter])]
+        self.assertEqual(attempts, [self.ULTRA, "openrouter/free", "gemini-3.8-flash"])
+        self.assertEqual([item["provider"] for kind, item in frames if kind == "route"],
+                         ["openrouter", "openrouter", "gemini", "ollama"])
+        self.assertEqual([item["content"] for kind, item in frames if kind == "token"], ["Local fallback answer."])
+        self.assertEqual(frames[-1][1]["model"], "llama3.2:3b")
+
+    async def test_sol_ultra_allows_larger_public_context_but_never_sends_private_or_secret_input(self):
+        public = "Explain how to reduce memory usage in a batch job. " * 2000
+        secret = "phone-backup-key-fixture-value"
+        attempts = []
+
+        async def attempt(provider, messages, _temperature):
+            attempts.append((provider["model"], messages[-1]["content"]))
+            yield "Cloud answer."
+
+        with patch("llm_router._fetch_sol_ultra_catalog", return_value={"data": [sol_catalog_row(self.ULTRA)]}) as fetch:
+            for options in ({"private": True}, {"allow_cloud": False}, {"mode": "offline"}, {"secret_values": (secret,)}):
+                frames = [frame async for frame in self.run_router(attempt, message=public + secret, **options)]
+                self.assertEqual([item["provider"] for kind, item in frames if kind == "route"], ["ollama"])
+            fetch.assert_not_awaited()
+            self.assertEqual(attempts, [])
+            frames = [frame async for frame in self.run_router(attempt, message=public)]
+        self.assertEqual(attempts, [(self.ULTRA, public)])
+        self.assertEqual([item["provider"] for kind, item in frames if kind == "route"], ["openrouter"])
+
+
 class SystemAgentApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
@@ -1344,6 +1596,27 @@ class SystemAgentApiTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
         self.assertFalse(task.done())
         return next(iter(self.app.state.approvals.pending))
+
+    async def test_home_diagnostics_only_runs_the_two_enabled_read_only_checks(self):
+        path = "/api/system-agents/diagnostics"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app),
+                                     base_url="http://127.0.0.1:8000") as visitor:
+            self.assertEqual((await visitor.post(path)).status_code, 403)
+        disabled = events(await self.client.post(path))
+        self.assertTrue(all("error" in payload["result"] for event, payload in disabled if event == "diagnostic"))
+        self.windows.prepare.assert_not_called()
+
+        await self.enable("network")
+        await self.enable("health")
+        response = await self.client.post(path)
+        frames = events(response)
+        self.assertEqual([entry.args for entry in self.windows.prepare.call_args_list],
+                         [("network_diagnose", {}), ("pc_health", {})])
+        self.assertTrue(all(not entry.kwargs["approved"] for entry in self.windows.execute.call_args_list))
+        self.assertEqual([payload["group"] for event, payload in frames if event == "diagnostic"], ["network", "health"])
+        self.assertTrue(all(payload["result"]["checked"] for event, payload in frames if event == "diagnostic"))
+        self.assertEqual(frames[-1][0], "done")
+        self.assertEqual(self.ollama.payloads, [])
 
     async def test_read_only_diagnostics_and_browser_dom_use_local_synthesis(self):
         states = (await self.client.get("/api/system-agents")).json()
@@ -1502,12 +1775,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             prompt = [{"role": "system", "content": "Be concise."}]
             stream = coding_events(ollama, workspace, approvals, DEFAULT_MODEL, prompt, DEFAULT_SETTINGS, lambda: "safe")
             name, proposal = await anext(stream)
+            while name == "status":
+                self.assertNotEqual(proposal["step"], "workspace.write")
+                name, proposal = await anext(stream)
             self.assertEqual(name, "approval")
             self.assertEqual(proposal["action"], "write")
             self.assertEqual(workspace.list(), [])
             self.assertTrue(approvals.resolve(proposal["id"], False))
             frames = [frame async for frame in stream]
-            self.assertTrue(frames[0][1]["result"]["denied"])
+            self.assertTrue(next(body["result"]["denied"] for event, body in frames if event == "tool"))
+            self.assertFalse(any(event == "status" and data["step"] == "workspace.write" for event, data in frames))
             self.assertEqual(workspace.list(), [])
 
     async def test_agent_honors_the_six_retry_limit(self):

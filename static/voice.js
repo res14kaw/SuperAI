@@ -3,8 +3,8 @@ import { requireSession } from './session.js';
 const SAMPLE_RATE = 16000;
 let preferBrowserOnce = false;
 
-async function toWav(blob) {
-  const context = new AudioContext();
+export async function toWav(blob, audioContext) {
+  const context = audioContext || new AudioContext();
   let samples;
   try {
     const audio = await context.decodeAudioData(await blob.arrayBuffer());
@@ -19,7 +19,7 @@ async function toWav(blob) {
     source.start();
     samples = (await resampler.startRendering()).getChannelData(0);
   } finally {
-    await context.close();
+    if (!audioContext) await context.close();
   }
   const wav = new ArrayBuffer(44 + samples.length * 2);
   const data = new DataView(wav);
@@ -154,9 +154,13 @@ export function stopSpeaking() {
   window.speechSynthesis?.cancel();
 }
 
+export function speechText(content) {
+  return content.replace(/```[\s\S]*?```/g, '').replace(/\[([^\]]+)\]\([^\)]+\)/g, '$1').replace(/[*#_`]/g, '').trim();
+}
+
 export async function readAloud(content, offlineServer) {
   stopSpeaking();
-  const text = content.replace(/```[\s\S]*?```/g, '').replace(/\[([^\]]+)\]\([^\)]+\)/g, '$1').replace(/[*#_`]/g, '').slice(0, 6000).trim();
+  const text = speechText(content).slice(0, 6000).trim();
   if (!text) return;
   const voice = window.speechSynthesis?.getVoices().find(({ localService }) => localService);
   if (voice) {

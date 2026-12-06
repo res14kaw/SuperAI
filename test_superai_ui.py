@@ -169,6 +169,8 @@ class BrowserOllama:
         html_split = answer.index("<button")
         html_detail = answer.index(" onclick=", html_split)
         css_split = answer.index("\n" + FENCE, answer.index("body {"))
+        if "Make a browser app fixture" in prompt:
+            await asyncio.sleep(0.9)
         yield {"message": {"content": answer[:html_split]}, "done": False}
         await asyncio.sleep(1.3)
         yield {"message": {"content": answer[html_split:html_detail]}, "done": False}
@@ -198,7 +200,7 @@ def authenticate_browser(page, expect, browser_error, root, bootstrap):
                 page.evaluate("url => { setTimeout(() => location.replace(url), 0); }", f"{root}/auth?token={bootstrap}")
             result = exchange.value
             assert result.status == 302 and result.headers.get("location") == "/"
-            expect(page.get_by_role("heading", name="What are we making?")).to_be_visible()
+            expect(page.locator("#welcome-title")).to_be_visible()
         except (browser_error, AssertionError):
             raise AssertionError("The file-origin launcher could not complete its one-time session handoff.") from None
     cookie = next((item for item in page.context.cookies() if item["name"] == "superai_session"), {})
@@ -283,20 +285,40 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     assert len([item for item in public_vault["connections"] if item["kind"] == "cloud"]) == 3
     assert "browser_fixture_groq_key" not in json.dumps(public_vault)
 
+    def open_composer_tools():
+        if not page.locator("#composer-tools").evaluate("(details) => details.open"):
+            page.locator("#composer-tools-toggle").click()
+
     def select_routing(previous, choice, current):
+        open_composer_tools()
         page.get_by_role("button", name=f"Inference routing, {previous}", exact=True).click()
+        sol_ultra_choice = dialog.locator(".route-choice").first
+        expect(sol_ultra_choice).to_have_accessible_name(sol_ultra)
+        expect(sol_ultra_choice).to_have_attribute("aria-pressed", str(previous == sol_ultra).lower())
         with page.expect_response(lambda item: item.url == f"{root}/api/settings" and item.request.method == "PATCH") as update:
             dialog.get_by_role("button", name=choice, exact=True).click()
         assert update.value.ok
         expect(dialog).not_to_be_visible()
+        open_composer_tools()
         expect(page.get_by_role("button", name=f"Inference routing, {current}", exact=True)).to_be_visible()
 
-    research = page.get_by_role("button", name="Deep Research", exact=True)
-    select_routing("Auto", "100% Offline Vault", "Offline")
+    sol_ultra = "⚡ Sol-Ultra (1M Free)"
+    research = page.locator("#research-toggle")
+    select_routing(sol_ultra, "100% Offline Vault", "Offline")
     expect(research).to_be_disabled()
     expect(page.get_by_role("button", name="Web", exact=True)).to_be_disabled()
     expect(page.get_by_role("button", name="Read web URLs", exact=True)).to_be_disabled()
-    select_routing("Offline", "Auto-Smart Cascade", "Auto")
+    page.keyboard.press("Control+k")
+    expect(dialog.get_by_role("heading", name="Command Palette")).to_be_visible()
+    query = dialog.get_by_role("searchbox")
+    query.fill("Sol-Ultra")
+    expect(dialog.get_by_role("button", name=sol_ultra)).to_be_visible()
+    with page.expect_response(lambda item: item.url == f"{root}/api/settings" and item.request.method == "PATCH") as update:
+        query.press("Enter")
+    assert update.value.json()["routing_mode"] == "sol-ultra"
+    expect(dialog).not_to_be_visible()
+    expect(draft).to_be_focused()
+    select_routing(sol_ultra, "Auto-Smart Cascade", "Auto")
     research.click()
     draft.fill("Compare the published release notes for Example Project and provide a research report.")
     send.click()
@@ -312,6 +334,11 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
     expect(page.locator(".inline-citation").filter(has_text="[1]")).to_have_attribute("href", "https://example.com/release")
     expect(send).to_be_visible()
     expect(page.get_by_text("Partial draft from the first provider", exact=False)).not_to_be_visible()
+    cloud_activity = page.locator(".reply-status-history").last
+    cloud_activity.locator("summary").click()
+    expect(cloud_activity.locator('[data-outcome="failed"]').first).to_be_visible()
+    expect(cloud_activity.locator('[data-outcome="completed"]').last).to_contain_text("Writing reply")
+    cloud_activity.locator("summary").click()
     assert cloud_calls == ["groq", "openrouter"]
 
     agent.click()
@@ -405,6 +432,10 @@ def check_cloud_research_and_stop(page, expect, root, cloud_calls):
         recovery = page.get_by_role("button", name="Retry / Continue", exact=True)
         expect(partial).to_be_visible()
         expect(recovery).to_be_visible()
+        stopped_reply = page.locator(".message.assistant").last
+        expect(stopped_reply.locator(".reply-status-live")).not_to_be_visible()
+        stopped_reply.locator(".reply-status-history summary").click()
+        expect(stopped_reply.locator('[data-outcome="stopped"]')).to_contain_text("Writing reply")
         if keyboard:
             page.reload()
             expect(partial).to_be_visible()
@@ -477,6 +508,9 @@ def check_system_agent_actions(page, expect, root, calls):
         expect(send).to_be_visible()
 
     start(browser_prompt)
+    waiting = page.locator(".message.assistant .reply-status-live").last
+    expect(waiting).to_contain_text("Waiting for your approval")
+    expect(waiting).to_have_attribute("data-phase", "waiting")
     expect(card.get_by_label("Command or operation preview")).to_have_text("Submit form #0")
     expect(card.get_by_text("https://example.invalid/form", exact=True)).to_be_visible()
     expect(card.get_by_text("Send one submission to the current webpage.", exact=True)).to_be_visible()
@@ -727,6 +761,60 @@ def check_flagship_ui(page, expect, root):
     expect(viewer).not_to_be_visible()
 
 
+def check_home_actions(page, expect, root):
+    page.locator("#new-thread").click()
+    welcome = page.locator("#welcome")
+    expect(welcome).to_be_visible()
+    expect(welcome.locator("[data-home-action]")).to_have_count(6)
+    expect(page.get_by_role("complementary", name="Workbench")).not_to_be_visible()
+
+    tools = page.locator("#composer-tools")
+    page.locator("#composer-tools-toggle").click()
+    assert tools.evaluate("(details) => details.open")
+    expect(page.get_by_role("button", name="Attach photos", exact=True)).to_be_visible()
+    expect(page.get_by_role("combobox", name="Chat model")).to_be_visible()
+    page.locator("#message").click()
+    assert not tools.evaluate("(details) => details.open")
+
+    dialog = page.get_by_role("dialog")
+    page.locator('[data-home-action="tiktok"]').click()
+    expect(dialog.get_by_label("Choose 3 photos")).to_be_visible()
+    dialog.get_by_role("button", name="Close dialog").click()
+
+    def data_fixture(route):
+        route.fulfill(json={"content": "Weather fixture" if "/weather" in route.request.url else "Stocks fixture"})
+
+    page.route(root + "/api/studio/data/**", data_fixture)
+    with page.expect_request(lambda req: req.url == root + "/api/studio/data/weather?query=Pasig"):
+        page.locator('[data-home-action="live-data"]').click()
+    expect(dialog.get_by_text("Weather fixture")).to_be_visible()
+    expect(dialog.get_by_text("Stocks fixture")).to_be_visible()
+    dialog.get_by_role("button", name="Close dialog").click()
+    page.unroute(root + "/api/studio/data/**", data_fixture)
+
+    page.locator('[data-home-action="code"]').click()
+    expect(page.get_by_role("button", name="Agent Mode", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#message")).to_be_focused()
+    expect(page.get_by_role("complementary", name="Workbench")).not_to_be_visible()
+
+    page.set_viewport_size({"width": 390, "height": 740})
+    expect(page.locator("#live-voice")).to_be_visible()
+    assert page.locator("body").evaluate("(node) => node.scrollWidth === innerWidth")
+    page.evaluate("""() => {
+        navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('Denied in fixture', 'NotAllowedError'); };
+    }""")
+    page.locator("#live-voice").click()
+    voice = page.get_by_role("dialog", name="Live voice")
+    expect(voice).to_be_visible()
+    expect(voice.get_by_role("status")).to_contain_text("Allow microphone access")
+    voice.get_by_role("button", name="End", exact=True).click()
+    expect(voice).not_to_be_visible()
+    page.locator('[data-home-action="design"]').click()
+    expect(page.get_by_role("complementary", name="Workbench")).to_be_visible()
+    page.get_by_role("button", name="Close workbench").click()
+    expect(page.get_by_role("complementary", name="Workbench")).not_to_be_visible()
+
+
 def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, system_calls):
     errors, console, bad_http, remote = [], [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -820,7 +908,10 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     dialog.get_by_role("button", name="Test & Connect").click()
     expect(dialog.get_by_text("Custom REST API is connected.")).to_be_visible()
     dialog.get_by_role("button", name="Close dialog").click()
+    expect(page.locator("#extension-badge")).not_to_be_visible()
+    page.locator("#composer-tools-toggle").click()
     expect(page.get_by_role("button", name="Open 6 active extensions")).to_be_visible()
+    page.locator("#composer-tools-toggle").click()
     vault = page.request.get(root + "/api/connections").json()
     assert len(vault["connections"]) == 7
     assert "fake-browser-only-secret" not in json.dumps(vault)
@@ -850,6 +941,11 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
 
     page.locator("#message").fill("Make a browser app fixture")
     page.get_by_role("button", name="Send message").click()
+    live_reply = page.locator(".message.assistant").last
+    activity_pill = live_reply.locator(".reply-status-live")
+    expect(activity_pill).to_contain_text("Local Ollama")
+    expect(live_reply.locator(".markdown")).to_be_empty()
+    expect(activity_pill).to_contain_text("Writing reply")
     expect(page.get_by_text("Browser workspace fixture.", exact=True)).to_be_visible()
     expect(page.get_by_text("<em>Raw markup fixture</em>", exact=True)).to_be_visible()
     assert page.locator(".markdown em").count() == 0
@@ -867,6 +963,15 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     expect(page.locator("#artifact-view iframe")).to_have_count(0)
     expect(page.get_by_label("Streaming style.css", exact=True)).to_contain_text("background: rgb(23, 45, 67)")
     expect(page.locator("#artifact-view iframe")).to_have_attribute("data-preview-state", "ready")
+    expect(activity_pill).not_to_be_visible()
+    history = live_reply.locator(".reply-status-history")
+    expect(history).to_be_visible()
+    expect(history.locator("ol")).not_to_be_visible()
+    history.locator("summary").click()
+    completed = history.locator('[data-outcome="completed"]')
+    expect(completed.filter(has_text="Local Ollama").first).to_be_visible()
+    expect(completed.last).to_contain_text("Writing reply")
+    history.locator("summary").click()
     expect(page.locator(".markdown pre")).to_have_count(0)
     iframe = page.frame_locator("#artifact-view iframe")
     expect(iframe.get_by_role("heading", name="Live app fixture")).to_be_visible()
@@ -954,7 +1059,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     expect(editor).to_have_value(edited_run)
 
     page.keyboard.press("Control+n")
-    expect(page.get_by_role("heading", name="What are we making?")).to_be_visible()
+    expect(page.locator("#welcome-title")).to_be_visible()
     page.locator("#message").fill("Show an unfinished code fixture")
     page.get_by_role("button", name="Send message", exact=True).click()
     expect(page.get_by_text("The code was left unfinished.", exact=True)).to_be_visible()
@@ -999,7 +1104,7 @@ def run_test(page, expect, root, hub, workspace, provider_calls, cloud_calls, sy
     check_custom_agents_and_mcp(page, expect, root)
     check_cloud_research_and_stop(page, expect, root, cloud_calls)
     check_flagship_ui(page, expect, root)
-    page.set_viewport_size({"width": 390, "height": 740})
+    check_home_actions(page, expect, root)
     page.get_by_role("button", name="Toggle sidebar").click()
     expect(page.get_by_role("button", name="Connections & Extensions")).to_be_visible()
     assert page.locator("body").evaluate("(node) => node.scrollWidth === innerWidth")

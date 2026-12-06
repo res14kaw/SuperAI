@@ -125,7 +125,7 @@ def _settings_value(key: str, value: str, redactor: SecretRedactor) -> str:
     elif key == "mode":
         valid = decoded in ("safe", "autonomous")
     elif key == "routing_mode":
-        valid = decoded in ("auto", "turbo", "offline")
+        valid = decoded in ("sol-ultra", "auto", "turbo", "offline")
     elif isinstance(default, bool):
         valid = type(decoded) is bool
         decoded = False

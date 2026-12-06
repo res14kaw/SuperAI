@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent import parse_model_output
+from chat_progress import progress
 from identity import system_identity
 from ollama_client import OllamaError
 from privacy import UNTRUSTED_RULE, quarantine_tool_result
@@ -57,6 +58,25 @@ _WINDOWS_ACTIONS = {
     "health": {"pc_health", "pc_close_app", "pc_cleanup_temp", "pc_system_repair"},
     "organizer": {"organizer_preview", "organizer_move", "organizer_undo"},
     "screen": {"screen_capture"},
+}
+_SYSTEM_PROGRESS = {
+    "network_diagnose": "Checking Wi-Fi, network adapters and connectivity...",
+    "network_repair": "Applying the approved network repair...",
+    "pc_health": "Checking Windows PC health...",
+    "pc_close_app": "Closing the approved app...",
+    "pc_cleanup_temp": "Cleaning temporary files...",
+    "pc_system_repair": "Running the approved Windows repair...",
+    "organizer_preview": "Scanning files to preview organization changes...",
+    "organizer_move": "Applying the approved file moves...",
+    "organizer_undo": "Undoing the approved file moves...",
+    "screen_capture": "Capturing the active window...",
+    "browser_navigate": "Opening the requested page in Chrome...",
+    "browser_inspect": "Inspecting the current page...",
+    "browser_console": "Checking browser console messages...",
+    "browser_extract": "Reading the requested page information...",
+    "browser_screenshot": "Taking a browser screenshot...",
+    "browser_fill_form": "Filling the approved browser form...",
+    "browser_submit_form": "Submitting the approved browser form...",
 }
 _REVIEW_REQUIRED = frozenset({
     "network_repair", "pc_close_app", "pc_cleanup_temp", "pc_system_repair",
@@ -212,6 +232,7 @@ class SystemAgents:
             return
         request = None
         try:
+            yield progress("system.prepare", "Preparing the requested system action...")
             request, preview, requires_approval = await self._prepare(group, step.action, step.arguments)
             approved = False
             if step.action in _REVIEW_REQUIRED or requires_approval:
@@ -222,6 +243,7 @@ class SystemAgents:
                 try:
                     payload = {"id": identifier, "action": step.action, "label": group.label, "external": True,
                                "approval_required": True, **preview}
+                    yield progress("approval.wait", "Waiting for system action approval...")
                     yield "approval_required", redactor.data(payload)
                     try:
                         approved = await asyncio.wait_for(decision, timeout=_APPROVAL_TIMEOUT) is True
@@ -232,7 +254,10 @@ class SystemAgents:
                 if not approved:
                     yield "system_result", _result_error("Approval was declined or expired. No change was executed.", denied=True)
                     return
+            yield progress(f"system.{step.action}", _SYSTEM_PROGRESS[step.action])
             result, locked = await self._execute(group, request, approved, cancellation, offline, lock_private, settings)
+            if "error" in result and not result.get("cancelled"):
+                yield progress(f"system.{step.action}", "The system action did not complete.", state="failed")
         except (ValueError, OSError) as exc:
             yield "system_result", _result_error(redactor.text(str(exc)))
             return
@@ -352,6 +377,8 @@ async def system_agent_events(suite, group, ollama, model, config, message, appr
     if offline and group.name == "browser":
         yield "token", {"content": "Offline Vault keeps the browser agent offline. Switch to Auto or Turbo to use it."}
         return
+    label = "Chrome Automator" if group.name == "browser" else group.label
+    yield progress(f"agent.{group.name}", f"Engaging {label}...")
     step = await propose_system_step(ollama, model, config, group, suite.specs(group), message)
     if step.action == "respond":
         yield "token", {"content": step.text or "Describe the system action or diagnostic you want to perform."}
@@ -359,6 +386,7 @@ async def system_agent_events(suite, group, ollama, model, config, message, appr
     if step.action == "screen_capture":
         yield "stage", {"agent": group.label, "status": "running",
                         "summary": "Switch to the window you want to capture within three seconds."}
+        yield progress("screen.wait", "Waiting for you to switch to the window to capture...")
         await asyncio.sleep(_WINDOW_SWITCH_SECONDS)
     result = {}
     async with aclosing(suite.events(group, step, message, approvals, settings, cancellation, lock_private,
@@ -374,10 +402,13 @@ async def system_agent_events(suite, group, ollama, model, config, message, appr
         yield "capture", capture
         yield "token", {"content": f"Saved {capture['label'].lower()} to `{capture['path']}`.\n\n"}
     if capture and group.name == "screen":
+        yield progress("vision.analyze", "Analyzing the screenshot with local vision...")
         async with aclosing(analyze_screen_capture(ollama, model, config, message,
                                                     {**result, "private_image": image}, redactor)) as events:
             async for event in events:
                 yield event
         return
+    if "error" not in result:
+        yield progress("agent.summarize", "Summarizing the system action results...")
     async for token in summarize_system_result(ollama, model, config, group, step, message, result, image, redactor):
         yield "token", {"content": token}

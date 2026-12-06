@@ -3,9 +3,8 @@ const modes = {
   redesign: 'AI Redesign', data: 'Live Data'
 };
 
-export function createStudio({ api, byId, button, element, field, formWithAction, openDialog, openMedia, renderMarkdown, report }) {
-  let currentJob = '';
-  let watchTimer = 0;
+export function createStudio({ api, byId, button, element, field, formWithAction, openDialog, openMedia, renderMarkdown, report, streamStatus }) {
+  const watchers = new Map();
 
   function choice(options, value) {
     const select = element('select', {}, ...Object.entries(options).map(([key, text]) => new Option(text, key)));
@@ -17,31 +16,74 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     return element('input', { type: 'number', min, max, step, value, required: true });
   }
 
-  function poll(id, status) {
-    clearTimeout(watchTimer);
-    currentJob = id;
-    watchTimer = setTimeout(async () => {
-      try {
-        const job = await api('/studio/jobs/' + id);
-        if (job.id !== currentJob) return;
-        status.textContent = job.status;
-        if (job.state === 'running') {
-          poll(id, status);
-          return;
-        }
-        currentJob = '';
-        if (job.state === 'done') {
-          if (status.isConnected && byId('dialog').open) byId('dialog').close();
-          openMedia(job);
-        } else if (!status.isConnected) {
-          report(new Error(job.status));
-        }
-      } catch (error) {
-        currentJob = '';
-        if (status.isConnected) status.textContent = error.message;
-        else report(error);
+  function watch(id, status, onJobEvent) {
+    const existing = watchers.get(id);
+    if (existing) {
+      existing.status = status;
+      if (existing.detail) status.textContent = existing.detail;
+      if (onJobEvent) existing.onJobEvent = onJobEvent;
+      return;
+    }
+    const watch = { status, onJobEvent, detail: status.textContent };
+    watchers.set(id, watch);
+    const path = '/studio/jobs/' + id;
+    const current = () => watchers.get(id) === watch;
+    function setDetail(detail) {
+      watch.detail = detail;
+      watch.status.textContent = detail;
+    }
+
+    function result(job) {
+      if (!current() || job.id !== id) return;
+      const changed = job.status !== watch.detail;
+      setDetail(job.status);
+      if (job.state === 'running') {
+        if (changed) watch.onJobEvent?.('status', { type: 'status', step: 'studio.update', detail: job.status });
+        poll();
+        return;
       }
-    }, 1100);
+      watchers.delete(id);
+      watch.onJobEvent?.('result', job);
+      if (job.state === 'done') {
+        if (watch.status.isConnected && byId('dialog').open) byId('dialog').close();
+        openMedia(job);
+      } else if (!watch.status.isConnected) {
+        report(new Error(job.status));
+      }
+    }
+
+    function poll() {
+      if (!current()) return;
+      setTimeout(async () => {
+        try {
+          result(await api(path));
+        } catch (error) {
+          if (!current()) return;
+          watchers.delete(id);
+          watch.onJobEvent?.('result', { state: 'error' });
+          if (watch.status.isConnected) setDetail(error.message);
+          else report(error);
+        }
+      }, 1100);
+    }
+
+    streamStatus(path + '/events', (event, payload) => {
+      if (!current()) return;
+      if (event === 'status') {
+        setDetail(payload.detail);
+        watch.onJobEvent?.('status', payload);
+      } else if (event === 'result') {
+        result(payload);
+      }
+    }).then(poll, (error) => {
+      if (!current()) return;
+      if (error.name === 'SessionRequired') {
+        watchers.delete(id);
+        watch.onJobEvent?.('result', { state: 'error' });
+        return;
+      }
+      poll();
+    });
   }
 
   function listRecent(target) {
@@ -53,7 +95,7 @@ export function createStudio({ api, byId, button, element, field, formWithAction
           if (job.state === 'running') {
             const status = element('p', { role: 'status', textContent: job.status });
             openDialog(name, [status]);
-            poll(job.id, status);
+            watch(job.id, status);
           } else {
             byId('dialog').close();
             openMedia(job);
@@ -78,7 +120,7 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     });
     const form = formWithAction([field('Lookup', kind), field('Query', query)], 'Look up', async () => {
       const selected = kind.value;
-      output.textContent = 'Checking…';
+      output.textContent = { weather: 'Checking live weather…', stocks: 'Fetching live stock data…', clock: 'Checking the world clock…' }[selected];
       const params = new URLSearchParams({ query: query.value });
       const data = await api('/studio/data/' + selected + '?' + params);
       if (selected === kind.value) renderMarkdown(output, data.content);
@@ -86,7 +128,7 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     return [form, output];
   }
 
-  function mediaForm(kind, initialFiles, brief) {
+  function mediaForm(kind, initialFiles, brief, onJobEvent, exactPhotos) {
     const image = kind === 'photo' || kind === 'redesign';
     const upload = element('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp', multiple: kind === 'tiktok' });
     let photos = kind === 'tiktok' ? initialFiles.slice(0, 5) : initialFiles.slice(0, 1);
@@ -109,7 +151,10 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     const cloudVoice = element('input', { type: 'checkbox' });
     const status = element('p', { role: 'status', className: 'studio-status' });
     const inputs = [];
-    if (kind !== 'nature') inputs.push(field(kind === 'tiktok' ? 'Photos (1–5)' : 'Photo', upload), selected);
+    if (kind !== 'nature') {
+      const photoLabel = kind !== 'tiktok' ? 'Photo' : exactPhotos ? 'Choose 3 photos' : 'Photos (1–5)';
+      inputs.push(field(photoLabel, upload), selected);
+    }
     if (!image) inputs.push(field('Video title', title), element('div', { className: 'settings-row' },
       field('Duration (seconds)', duration), field('Soundscape', style)));
     if (image) inputs.push(field('Aspect ratio', aspect));
@@ -124,6 +169,7 @@ export function createStudio({ api, byId, button, element, field, formWithAction
     if (kind === 'photo') inputs.push(element('div', { className: 'settings-row' }, field('Brightness', brightness),
       field('Contrast', contrast), field('Vibrance', vibrance), field('Background blur', blur)), field('Text watermark', watermark));
     const form = formWithAction(inputs, image ? 'Create image' : 'Render video', async () => {
+      if (kind === 'tiktok' && exactPhotos && photos.length !== exactPhotos) throw new Error('Choose exactly three photos for your TikTok video.');
       if (kind !== 'nature' && !photos.length) throw new Error('Choose a photo first.');
       const settings = { kind, title: title.value, script: script.value, duration: Number(duration.value), style: style.value,
         aspect: aspect.value, brightness: Number(brightness.value), contrast: Number(contrast.value), vibrance: Number(vibrance.value),
@@ -131,20 +177,26 @@ export function createStudio({ api, byId, button, element, field, formWithAction
       const data = new FormData();
       data.append('settings', JSON.stringify(settings));
       if (kind !== 'nature') for (const photo of photos) data.append('photo', photo);
-      const job = await api('/studio/jobs', { method: 'POST', body: data });
-      status.textContent = job.status;
-      poll(job.id, status);
+      status.textContent = kind === 'nature' ? 'Starting the Studio render…' : 'Sending the selected photos to Studio…';
+      try {
+        const job = await api('/studio/jobs', { method: 'POST', body: data });
+        status.textContent = job.status;
+        watch(job.id, status, onJobEvent);
+      } catch (error) {
+        status.textContent = '';
+        throw error;
+      }
     });
     return [form, status];
   }
 
   function open(kind = 'tiktok', options = {}) {
     if (!Object.hasOwn(modes, kind)) kind = 'tiktok';
-    const { files = [], brief = '' } = options;
+    const { files = [], brief = '', onJobEvent, exactPhotos } = options;
     const mode = choice(modes, kind);
     mode.addEventListener('change', () => open(mode.value, options));
     const recent = element('ul', { className: 'dialog-list studio-recent', 'aria-label': 'Recent Studio projects', hidden: true });
-    openDialog('Studio', [field('Studio tool', mode), ...(kind === 'data' ? dataForm(options.dataKind, options.query) : mediaForm(kind, files, brief)), recent], 'studio-dialog');
+    openDialog('Studio', [field('Studio tool', mode), ...(kind === 'data' ? dataForm(options.dataKind, options.query) : mediaForm(kind, files, brief, onJobEvent, exactPhotos)), recent], 'studio-dialog');
     listRecent(recent);
   }
 

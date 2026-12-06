@@ -6,18 +6,26 @@ import { openCommandPalette } from './command-palette.js';
 import { requireSession } from './session.js';
 import { createStreamingReply } from './streaming-reply.js';
 import { readAloud, startListening, stopSpeaking } from './voice.js';
+import { createLiveVoice } from './live-voice.js';
 import { createWorkbench } from './workbench.js';
 import { createUpgradeScout } from './upgrade-scout.js';
 import { createStudio } from './studio.js';
 
 const byId = (id) => document.getElementById(id);
 const desktopAccess = location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname);
+const solUltraMode = 'sol-ultra';
+const solUltraLabel = '⚡ Sol-Ultra (1M Free)';
 const state = {
-  status: {}, settings: { mode: 'safe', routing_mode: 'auto', num_ctx: 8192, temperature: .6 },
+  status: {}, settings: { mode: 'safe', routing_mode: solUltraMode, num_ctx: 8192, temperature: .6 },
   threads: [], projects: [], thread: null, documents: [], messages: [], artifacts: [], web: false, research: false, agent: false, urls: [],
   generation: null, uploads: 0, speaking: false, stopListening: null, historyUnlockAvailable: false
 };
 const routeModes = {
+  [solUltraMode]: {
+    label: solUltraLabel,
+    title: solUltraLabel,
+    description: 'Uses free cloud models with up to 1M tokens when available. Fallback models may have smaller context limits.'
+  },
   auto: { label: 'Auto', title: 'Auto-Smart Cascade', icon: 'route', description: 'Tries enabled cloud providers for eligible prompts, including quick chats, and can fall back to Local Ollama.' },
   turbo: { label: 'Turbo', title: 'Cloud Turbo', icon: 'bolt', description: 'Starts with the fastest observed enabled provider. Private inputs remain local.' },
   offline: { label: 'Offline', title: '100% Offline Vault', icon: 'shield', description: 'Uses Local Ollama and disables web requests and network extensions for this turn.' }
@@ -92,8 +100,8 @@ async function api(path, options) {
   return response.status === 204 ? null : response.json();
 }
 
-async function stream(path, body, onEvent, signal) {
-  const response = await fetchApi(path, { method: 'POST', body, signal });
+async function stream(path, body, onEvent, signal, method = 'POST') {
+  const response = await fetchApi(path, { method, body, signal });
   if (!response.body) throw new Error('A streaming response was expected.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -195,13 +203,15 @@ function updateMode() {
 
 function updateRouting() {
   const mode = state.settings.routing_mode;
-  const config = routeModes[mode] || routeModes.auto;
+  const config = routeModes[mode] || routeModes[solUltraMode];
   const toggle = byId('routing-toggle');
   toggle.title = config.title;
   toggle.dataset.mode = mode;
   toggle.setAttribute('aria-label', `Inference routing, ${config.label}`);
   byId('routing-label').textContent = config.label;
-  byId('routing-icon').setAttribute('href', `#icon-${config.icon}`);
+  const routingIcon = byId('routing-icon');
+  routingIcon.parentElement.toggleAttribute('hidden', !config.icon);
+  if (config.icon) routingIcon.setAttribute('href', `#icon-${config.icon}`);
   updateWebAvailability();
   renderCloudHistory();
 }
@@ -244,6 +254,7 @@ function refreshStatus() {
 
 function renderStatus() {
   byId('snap-screen').hidden = !desktopAccess || state.status.snap_screen === false;
+  updateHomeCapture();
   const online = (typeof state.status.ollama === 'object' ? state.status.ollama?.available : state.status.ollama) === true;
   byId('connection-dot').className = online ? 'online' : 'offline';
   byId('connection-label').textContent = online ? 'Ollama connected' : 'Ollama offline';
@@ -363,7 +374,7 @@ function renderCloudHistory() {
   byId('cloud-history-title').textContent = unlocked ? 'Cloud routing unlocked' : 'Cloud routing blocked by chat history';
   const offline = state.settings.routing_mode === 'offline';
   let scope = unlocked ? 'New eligible prompts can use cloud models.' : 'New eligible prompts can use cloud models after unlocking.';
-  if (offline) scope = unlocked ? 'Offline Vault keeps new prompts local.' : 'Switch to Auto or Turbo to unlock cloud routing.';
+  if (offline) scope = unlocked ? 'Offline Vault keeps new prompts local.' : 'Select a cloud routing mode to unlock cloud routing.';
   byId('cloud-history-description').textContent = `${scope} Earlier private context stays local.`;
   button.hidden = unlocked;
   button.disabled = offline || Boolean(state.generation) || unlockingThread !== null;
@@ -546,7 +557,7 @@ function linkCitations(target, sources) {
 
 function renderMarkdown(target, content, streaming = false, sources = []) {
   if (!content) {
-    target.replaceChildren(element('p', { className: 'stream-pending', textContent: streaming ? 'Thinking…' : '' }));
+    target.replaceChildren();
     return;
   }
   if (!window.marked || !window.DOMPurify) {
@@ -622,8 +633,11 @@ function renderRoute(target, route, fallback = '', quarantine = '') {
     const label = [name, route.model].filter(Boolean).join(' · ');
     const badge = element('span', { className: route.privacy_lock ? 'route-result private' : 'route-result' },
       icon(route.privacy_lock ? 'shield' : route.provider === 'ollama' || route.provider === 'local' ? 'models' : 'cloud'), label);
+    const context = Number.isSafeInteger(route.context_length) && route.context_length > 0
+      ? route.context_length.toLocaleString() + '-token context limit.' : '';
+    if (context) badge.title = context;
     target.append(badge);
-    addNote(route.privacy_lock ? 'Private context' : 'Routing details', route.reason);
+    addNote(route.privacy_lock ? 'Private context' : 'Routing details', [route.reason, context].filter(Boolean).join(' '));
   }
   addNote('Fallback', [...new Set([route?.fallback_reason, fallback].filter(Boolean))].join('\n'), 'route-fallback');
   addNote('Quarantined content', quarantine || route?.quarantine_notice, 'route-quarantine');
@@ -718,6 +732,95 @@ function renderMessageActions(view, message) {
   actions.replaceChildren(edit, branch, ...(message.role === 'assistant' ? [regenerate] : []));
 }
 
+const replyStatusMarkers = {
+  active: ['\u2022', ''],
+  completed: ['\u2713', 'Completed '],
+  failed: ['!', 'Failed '],
+  stopped: ['\u2013', 'Stopped '],
+  interrupted: ['\u2013', 'Interrupted ']
+};
+
+function createReplyTimeline() {
+  const pulse = element('span', { className: 'reply-status-dot', ariaHidden: 'true' });
+  const label = element('span');
+  const live = element('div', { className: 'reply-status-live', role: 'status', ariaAtomic: 'true' }, pulse, label);
+  const log = element('ol', { className: 'reply-status-log' });
+  const history = element('details', { className: 'reply-status-history', hidden: true },
+    element('summary', { textContent: 'Response activity' }), log);
+  const node = element('div', { className: 'reply-status', hidden: true }, live, history);
+  let current;
+
+  function setOutcome(entry, outcome) {
+    const [symbol, status] = replyStatusMarkers[outcome];
+    entry.row.dataset.outcome = outcome;
+    entry.marker.textContent = symbol;
+    entry.accessible.textContent = status;
+  }
+
+  function settle(outcome) {
+    if (!current) return;
+    setOutcome(current, outcome);
+    current = undefined;
+  }
+
+  function show(detail, phase) {
+    live.dataset.phase = phase;
+    label.textContent = detail;
+  }
+
+  function start() {
+    node.hidden = false;
+    history.open = false;
+    history.hidden = true;
+    live.hidden = false;
+    show('Starting your request\u2026', 'active');
+  }
+
+  function record(event) {
+    const step = event?.step;
+    const detail = typeof event?.detail === 'string' ? event.detail.trim().slice(0, 320) : '';
+    if (typeof step !== 'string' || !step || step.length > 80 || !detail) return;
+    if (live.hidden) start();
+    const phase = event.state === 'failed' || event.state === 'waiting' ? event.state : 'active';
+    if (phase === 'failed' && current && (current.step === step || current.step === 'writing-reply')) {
+      current.label.textContent = detail;
+      settle('failed');
+    } else {
+      if (current?.step === step && current.label.textContent === detail && live.dataset.phase === phase) return;
+      const marker = element('span', { className: 'reply-status-marker', ariaHidden: 'true' });
+      const accessible = element('span', { className: 'sr-only' });
+      const entryLabel = element('span', { textContent: detail });
+      if (phase === 'failed' && !current && log.lastElementChild?.dataset.outcome === 'failed'
+          && log.lastElementChild.lastElementChild?.textContent === detail) return;
+      settle('completed');
+      const row = element('li', { className: 'reply-status-step' }, marker, accessible, entryLabel);
+      current = { step, marker, accessible, label: entryLabel, row };
+      setOutcome(current, 'active');
+      log.append(row);
+      if (log.childElementCount > 48) log.firstElementChild.remove();
+      if (phase === 'failed') settle('failed');
+    }
+    show(detail, phase);
+  }
+
+  return {
+    node,
+    start,
+    record,
+    failCurrent() {
+      if (!current) return;
+      settle('failed');
+      show('Trying the next route\u2026', 'waiting');
+    },
+    finish(outcome) {
+      settle(outcome);
+      live.hidden = true;
+      history.hidden = !log.childElementCount;
+      node.hidden = history.hidden;
+    }
+  };
+}
+
 function appendMessage(message, key = crypto.randomUUID(), pending = false) {
   const assistant = message.role !== 'user';
   const row = element('article', { className: `message ${assistant ? 'assistant' : 'user'}` });
@@ -732,6 +835,7 @@ function appendMessage(message, key = crypto.randomUUID(), pending = false) {
   const artifacts = element('div', { className: 'message-artifacts', hidden: true });
   const recovery = element('div', { className: 'message-artifacts', hidden: true });
   const activity = element('div');
+  const timeline = assistant ? createReplyTimeline() : null;
   const actions = element('div', { className: 'message-actions' });
   if (assistant) {
     row.append(element('img', { src: '/static/logo.svg', alt: '' }));
@@ -746,10 +850,12 @@ function appendMessage(message, key = crypto.randomUUID(), pending = false) {
     markdown.textContent = message.content;
     appendCaptureSources(captures, message.sources);
   }
-  content.append(activity, routing, research, sources, captures, markdown, artifacts, recovery, actions);
+  content.append(activity, routing, research, sources, captures);
+  if (timeline) content.append(timeline.node);
+  content.append(markdown, artifacts, recovery, actions);
   row.append(content);
   byId('messages').append(row);
-  const view = { key, row, markdown, sources, captures, artifacts, activity, routing, research, recovery, actions };
+  const view = { key, row, markdown, sources, captures, artifacts, activity, routing, research, recovery, actions, timeline };
   messageViews.set(message, view);
   if (!pending) renderMessageActions(view, message);
   if (assistant && message.interrupted) renderInterruption(view, message);
@@ -873,12 +979,14 @@ function updateGenerating(active) {
   send.title = label;
   send.disabled = !active && (state.uploads > 0 || unlockingThread === state.thread?.id);
   byId('snap-screen').disabled = active || state.uploads > 0 || unlockingThread === state.thread?.id;
+  updateHomeCapture();
   byId('composer-status').textContent = active ? 'Generating…' : state.uploads ? 'Indexing documents…' : 'Enter to send · Shift + Enter for a new line';
   renderCloudHistory();
 }
 
 function stopWork(quiet = false) {
   if (stopping) return stopping;
+  if (liveVoice.active) liveVoice.end();
   const generation = state.generation;
   const hadWork = Boolean(generation || workbench.isRunning());
   const stop = byId('kill-switch');
@@ -944,8 +1052,12 @@ async function readInterruptedReply(threadId, previousCount, resumeId, previousC
   return { payload, reply: resumeId && last?.id === resumeId ? last : null };
 }
 
-async function generateReply({ content = '', input, interrupted, view, resumeId, snapScreen = false, plainReply = false, systemAgent }) {
+async function generateReply({ content = '', input, interrupted, view, resumeId, snapScreen = false,
+  plainReply = false, systemAgent, voice = false, signal } = {}) {
+  if (signal?.aborted) return '';
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
   state.generation = controller;
   updateGenerating(true);
   notice('');
@@ -965,6 +1077,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
   let fallback = '';
   let quarantine = '';
   let liveReply;
+  let writing = false;
   try {
     thread = await ensureThread();
     if (controller.signal.aborted) return;
@@ -973,12 +1086,13 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
       submittedMessage = { role: 'user', content };
       state.messages.push(submittedMessage);
       userView = appendMessage(submittedMessage);
-      input.value = '';
+      if (!voice) input.value = '';
       assistant = appendMessage({ role: 'assistant', content: '' }, undefined, true);
       showConversation();
     } else {
       assistant.recovery.hidden = true;
     }
+    assistant.timeline.start();
     function openLiveReply() {
       return createStreamingReply(assistant.markdown, assistant.key, {
         initial: previousContent,
@@ -989,35 +1103,54 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
     }
     liveReply = openLiveReply();
     scrollToLatest(true);
-    const body = { message: content, agent: state.agent, routing_mode: state.settings.routing_mode };
+    const body = { message: content, agent: !voice && state.agent, routing_mode: state.settings.routing_mode };
     if (snapScreen) body.snap_screen = true;
-    if (plainReply) body.plain_reply = true;
+    if (plainReply || voice) body.plain_reply = true;
     if (systemAgent) Object.assign(body, { agent: true, system_agent: systemAgent });
     const model = byId('chat-model').value;
     if (model) body.model = model;
-    if (!interrupted && !snapScreen && state.web) {
+    if (!voice && !interrupted && !snapScreen && state.web) {
       body.web_query = Array.from(content).slice(0, 400).join('');
       state.web = false;
       byId('web-toggle').setAttribute('aria-pressed', 'false');
     }
-    if (!interrupted && !snapScreen && state.research) {
+    if (!voice && !interrupted && !snapScreen && state.research) {
       body.deep_research = true;
       state.research = false;
       byId('research-toggle').setAttribute('aria-pressed', 'false');
     }
-    if (!interrupted && !snapScreen && state.urls.length) {
+    if (!voice && !interrupted && !snapScreen && state.urls.length) {
       body.urls = [...state.urls];
       state.urls = [];
       renderAttachments();
     }
     const path = interrupted ? `/threads/${thread.id}/messages/${resumeId}/continue` : `/threads/${thread.id}/chat`;
     await stream(path, interrupted ? undefined : body, (type, data) => {
-      if (type === 'token') {
+      if (type === 'status') {
+        assistant.timeline.record(data);
+        scrollToLatest();
+      } else if (type === 'token') {
+        if (!writing && typeof data.content === 'string' && data.content.trim()) {
+          writing = true;
+          assistant.timeline.record({ step: 'writing-reply', detail: 'Writing reply\u2026' });
+        }
         total += data.content || '';
         liveReply.append(data.content);
       } else if (type === 'studio') {
         const openStudio = button('Open Studio');
-        openStudio.addEventListener('click', () => studio.open(data.kind, { brief: content }));
+        openStudio.addEventListener('click', () => studio.open(data.kind, {
+          brief: content,
+          onJobEvent: (type, jobEvent) => {
+            if (!assistant.row.isConnected || state.generation === controller) return;
+            if (type === 'status') {
+              assistant.timeline.record(jobEvent);
+              scrollToLatest();
+            } else if (type === 'result') {
+              const outcome = jobEvent?.state === 'done' ? 'completed' : jobEvent?.state === 'stopped' ? 'stopped' : 'failed';
+              assistant.timeline.finish(outcome);
+            }
+          }
+        }));
         assistant.captures.append(openStudio);
       } else if (type === 'sources') {
         shownSources = data.sources || [];
@@ -1039,6 +1172,8 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
         quarantine = data.message || data.summary || 'Untrusted reference material is available for synthesis only.';
         renderRoute(assistant.routing, route, fallback, quarantine);
       } else if (type === 'reset') {
+        assistant.timeline.failCurrent();
+        writing = false;
         liveReply.dispose();
         liveReply = openLiveReply();
         total = previousContent;
@@ -1049,6 +1184,9 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
       } else if (type === 'research') {
         renderResearch(assistant.research, data);
       } else if (type === 'approval' || type === 'approval_required') {
+        if (typeof data.id === 'string' && data.id) {
+          assistant.timeline.record({ step: 'approval', detail: 'Waiting for your approval\u2026', state: 'waiting' });
+        }
         showApproval(data, type === 'approval_required');
       } else if (['plan', 'stage', 'tool'].includes(type)) {
         recordActivity(assistant.activity, type, data);
@@ -1066,10 +1204,13 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
           route = data.message.route || route;
         }
         complete = true;
+        assistant.timeline.finish('completed');
       } else if (type === 'cancelled') {
         cancelled = true;
+        assistant.timeline.finish('stopped');
         notice('Active work stopped.');
       } else if (type === 'error') {
+        assistant.timeline.finish('failed');
         if (data.reply && typeof data.reply === 'object') persisted = data.reply;
         throw new Error(data.message || 'Generation failed.');
       }
@@ -1080,6 +1221,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
     if (controller.signal.aborted || error.name === 'AbortError') cancelled = true;
     else report(error);
   } finally {
+    signal?.removeEventListener('abort', abort);
     liveReply?.dispose();
     workbench.clearStreamingArtifacts();
     byId('approvals').replaceChildren();
@@ -1101,12 +1243,13 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
         userView.row.remove();
         assistant.row.remove();
         showConversation();
-        if (!input.value) input.value = content;
+        if (!voice && !input.value) input.value = content;
       } else {
         const localContent = !complete && persisted?.content === previousContent && total.length > previousContent.length
           ? total : (persisted?.content ?? total);
         const message = { ...persisted, role: 'assistant', content: localContent, sources: persisted?.sources ?? shownSources,
           route, interrupted: persisted?.interrupted ?? !complete };
+        assistant.timeline.finish(message.interrupted ? (cancelled ? 'stopped' : 'interrupted') : 'completed');
         if (interrupted) state.messages[state.messages.length - 1] = message;
         else state.messages.push(message);
         messageViews.set(message, assistant);
@@ -1121,7 +1264,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
           const { artifacts } = result;
           addMessageArtifacts(assistant.artifacts, artifacts);
           if (artifacts.length) workbench.openArtifact(artifacts.find(({ extension }) => extension === 'html')?.key || artifacts[0].key);
-          if (state.speaking) readAloud(localContent, state.status.voice?.tts).catch(report);
+          if (!voice && state.speaking) readAloud(localContent, state.status.voice?.tts).catch(report);
         }
       }
     }
@@ -1140,6 +1283,7 @@ async function generateReply({ content = '', input, interrupted, view, resumeId,
     refreshStatus().catch(report);
     scrollToLatest(true);
   }
+  return complete && !cancelled && !controller.signal.aborted ? total : '';
 }
 
 async function uploadDocuments(files) {
@@ -1364,7 +1508,10 @@ function routingDialog() {
   };
   for (const [id, mode] of Object.entries(routeModes)) {
     const control = button(mode.title, 'route-choice');
-    control.replaceChildren(icon(mode.icon), element('span', {}, element('strong', { textContent: mode.title }), element('small', { textContent: mode.description })));
+    const copy = element('span', {}, element('strong', { textContent: mode.title }),
+      element('small', { textContent: mode.description }));
+    if (mode.icon) control.replaceChildren(icon(mode.icon), copy);
+    else control.replaceChildren(copy);
     control.setAttribute('aria-label', mode.title);
     control.setAttribute('aria-pressed', String(state.settings.routing_mode === id));
     control.addEventListener('click', () => selectMode(id));
@@ -1586,7 +1733,7 @@ function closeSidebar() {
   syncSidebar();
 }
 
-const narrowScreen = matchMedia('(max-width: 760px)');
+const narrowScreen = matchMedia('(max-width: 760px), (max-height: 540px) and (pointer: coarse)');
 
 function syncSidebar() {
   const app = byId('app');
@@ -1626,7 +1773,18 @@ const workbench = createWorkbench({
 
 const studio = createStudio({
   api, byId, button, element, field, formWithAction, openDialog, renderMarkdown, report,
+  streamStatus: (path, onEvent, signal) => stream(path, undefined, onEvent, signal, 'GET'),
   openMedia: (job) => workbench.openMedia(job, () => studio.showResult(job))
+});
+
+const liveVoice = createLiveVoice({
+  dialog: byId('live-voice-overlay'),
+  stateText: byId('live-voice-state'),
+  phaseNode: byId('live-voice-orb'),
+  endButton: byId('live-voice-end'),
+  api, fetchApi, report,
+  serverSpeech: () => state.status.voice?.tts !== false,
+  submit: (text, signal) => generateReply({ content: text, input: byId('message'), voice: true, signal })
 });
 
 function showCommandPalette() {
@@ -1651,6 +1809,10 @@ function showCommandPalette() {
     byId('history-query').focus();
   };
   const commands = [
+    [solUltraLabel, 'Switch to free cloud routing for coding and workflows', async () => {
+      await saveSettings({ routing_mode: solUltraMode });
+      byId('message').focus();
+    }],
     ['Search chats', 'Find messages and conversations', searchChats],
     ['Wi-Fi Doctor', 'Read-only network diagnostics', () => {
       if (state.generation || stopping || state.uploads) return notice('Wait for the current response or upload to finish.');
@@ -1674,10 +1836,93 @@ function showCommandPalette() {
   openCommandPalette({ commands, openDialog, byId, element, button, report });
 }
 
-function attachFiles(files) {
+function attachFiles(files, photosOnly = false) {
   const photos = files.filter((file) => /^image\/(?:jpeg|png|webp)$/.test(file.type) || /\.(?:jpe?g|png|webp)$/i.test(file.name));
+  if (photosOnly && files.length !== photos.length) return notice('Choose JPEG, PNG, or WebP photos.', true);
   if (photos.length) studio.open(photos.length > 1 ? 'tiktok' : 'photo', { files: photos });
-  uploadDocuments(files.filter((file) => !photos.includes(file))).catch(report);
+  if (!photosOnly) uploadDocuments(files.filter((file) => !photos.includes(file))).catch(report);
+}
+
+function updateHomeCapture() {
+  const tile = document.querySelector('[data-home-action="snap"]');
+  const available = desktopAccess && state.status.snap_screen !== false;
+  tile.disabled = !available || byId('snap-screen').disabled;
+  byId('home-snap-note').textContent = available ? 'Capture this display' : 'On the Windows workstation';
+}
+
+function snapScreenFromComposer() {
+  if (!desktopAccess || state.status.snap_screen === false || byId('snap-screen').disabled) return;
+  const input = byId('message');
+  const content = input.value.trim() || 'Look at my screen and help me fix this.';
+  return generateReply({ content, input, snapScreen: true });
+}
+
+function openMarketSnapshot() {
+  const readings = [
+    ['Market movers', '/studio/data/stocks'],
+    ['Pasig weather', '/studio/data/weather?query=Pasig']
+  ].map(([title, path]) => ({
+    path,
+    output: element('div', { className: 'markdown', textContent: 'Checking…', role: 'status' }),
+    title
+  }));
+  openDialog('Live Stocks & Weather', readings.map(({ title, output }) =>
+    element('section', { className: 'home-utility-panel' }, element('h3', { textContent: title }), output)));
+  for (const { path, output } of readings) {
+    api(path).then(({ content }) => {
+      if (output.isConnected) renderMarkdown(output, content);
+    }).catch((error) => { if (output.isConnected) output.textContent = error.message; });
+  }
+}
+
+function diagnosticSummary(group, result) {
+  const name = group === 'network' ? 'Wi-Fi & Connectivity' : 'PC Health';
+  const card = element('section', { className: 'home-utility-panel' },
+    element('h3', { textContent: name }));
+  if (result.error || result.cancelled) {
+    card.append(element('p', { textContent: result.error || 'Check stopped.' }));
+    return card;
+  }
+  if (group === 'network' && Array.isArray(result.adapters)) {
+    const connected = result.adapters.filter((adapter) => adapter.status === 'Up').length;
+    const checks = Array.isArray(result.pings) ? result.pings : [];
+    card.append(element('p', { textContent: connected ? String(connected) + ' active network adapter(s).' : 'Windows reported no active network adapters.' }));
+    if (checks.length) card.append(element('p', { textContent: checks.filter((check) => check.exit_code === 0).length +
+      ' of ' + checks.length + ' connectivity checks returned a reply.' }));
+  } else {
+    const metrics = [['CPU', result.cpu_percent], ['Memory', result.ram?.percent], ['System disk', result.disk?.percent]];
+    const labels = metrics.filter(([, value]) => Number.isFinite(value));
+    if (labels.length) card.append(element('dl', { className: 'diagnostic-metrics' },
+      ...labels.flatMap(([label, value]) => [
+        element('dt', { textContent: label }), element('dd', { textContent: Math.round(value) + '% used' })
+      ])
+    ));
+    else card.append(element('p', { textContent: 'Check complete.' }));
+  }
+  return card;
+}
+
+async function openDiagnostics() {
+  const dialog = byId('dialog');
+  const controller = new AbortController();
+  const close = () => controller.abort();
+  const status = element('p', { role: 'status', textContent: 'Starting Windows diagnostics…' });
+  const results = element('div');
+  openDialog('Wi-Fi / PC Health', [status, results]);
+  dialog.addEventListener('close', close, { once: true });
+  try {
+    await stream('/system-agents/diagnostics', undefined, (event, payload) => {
+      if (!results.isConnected) return;
+      if (event === 'status') status.textContent = payload.detail;
+      else if (event === 'diagnostic') results.append(diagnosticSummary(payload.group, payload.result));
+      else if (event === 'done') status.textContent = 'Diagnostics complete.';
+      else if (event === 'cancelled') status.textContent = 'Diagnostics stopped.';
+    }, controller.signal);
+  } catch (error) {
+    if (error.name !== 'AbortError' && status.isConnected) status.textContent = error.message;
+  } finally {
+    dialog.removeEventListener('close', close);
+  }
 }
 
 function initEvents() {
@@ -1700,6 +1945,7 @@ function initEvents() {
     if (byId('app').classList.contains('sidebar-open') && !event.target.closest('.sidebar, #sidebar-toggle')) closeSidebar();
   });
   document.addEventListener('keydown', (event) => {
+    if (byId('live-voice-overlay').open) return;
     if (event.key === 'Escape' && !event.isComposing) {
       if (state.generation || workbench.isRunning() || stopping) {
         event.preventDefault();
@@ -1787,15 +2033,43 @@ function initEvents() {
     state.agent = !state.agent;
     for (const control of agentControls) control.setAttribute('aria-pressed', String(state.agent));
   });
+  const tools = byId('composer-tools');
+  const actions = {
+    code: () => {
+      if (!state.agent) byId('agent-toggle').click();
+      byId('message').focus();
+    },
+    tiktok: () => studio.open('tiktok', { exactPhotos: 3 }),
+    design: () => workbench.open3D(),
+    'live-data': openMarketSnapshot,
+    diagnostics: openDiagnostics,
+    snap: snapScreenFromComposer
+  };
+  for (const tile of document.querySelectorAll('[data-home-action]')) {
+    tile.addEventListener('click', () => Promise.resolve(actions[tile.dataset.homeAction]?.()).catch(report));
+  }
   const snapScreen = byId('snap-screen');
   snapScreen.hidden = !desktopAccess;
+  updateHomeCapture();
   snapScreen.addEventListener('click', () => {
-    if (state.generation || stopping || state.uploads || unlockingThread === state.thread?.id) return;
-    const input = byId('message');
-    const content = input.value.trim() || 'Look at my screen and help me fix this.';
-    generateReply({ content, input, snapScreen: true }).catch(report);
+    tools.open = false;
+    snapScreenFromComposer()?.catch(report);
   });
-  byId('upload').addEventListener('click', () => byId('document-input').click());
+  document.addEventListener('click', (event) => {
+    if (tools.open && !tools.contains(event.target)) tools.open = false;
+  });
+  byId('upload').addEventListener('click', () => {
+    tools.open = false;
+    byId('document-input').click();
+  });
+  byId('upload-photo').addEventListener('click', () => {
+    tools.open = false;
+    byId('photo-input').click();
+  });
+  byId('photo-input').addEventListener('change', (event) => {
+    attachFiles([...event.target.files], true);
+    event.target.value = '';
+  });
   byId('document-input').addEventListener('change', (event) => {
     attachFiles([...event.target.files]);
     event.target.value = '';
@@ -1834,6 +2108,12 @@ function initEvents() {
     if (!state.speaking) stopSpeaking();
   });
   const microphone = byId('mic-toggle');
+  byId('live-voice').addEventListener('click', () => {
+    if (state.generation || stopping || state.uploads) return notice('Wait for the current response or upload to finish.');
+    if (state.stopListening || microphone.disabled) return notice('Stop microphone dictation before starting Live Voice.');
+    stopSpeaking();
+    liveVoice.open();
+  });
   microphone.addEventListener('click', async () => {
     if (state.stopListening) {
       state.stopListening();

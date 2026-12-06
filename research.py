@@ -5,6 +5,9 @@ import re
 from itertools import zip_longest
 from urllib.parse import urlsplit
 
+from chat_progress import progress, short_detail
+from privacy import DEFAULT_REDACTOR
+
 _QUERY_INSTRUCTIONS = frozenset(["about", "and", "compare", "docs", "documentation", "explain", "find", "from", "official", "please", "research", "show", "sources", "summarize", "the", "what", "with", "write"])
 
 
@@ -58,6 +61,7 @@ async def research_events(query, search, read):
     topics = _words(clean) - _QUERY_INSTRUCTIONS
     queries = [clean, f"{clean} primary sources", f"{clean} evidence limitations"]
     yield "research", {"stage": "search", "status": "running", "summary": "Searching for public sources in parallel."}
+    yield progress("research.search", f"Searching live web for {short_detail(DEFAULT_REDACTOR.text(clean))}...")
     results = await asyncio.gather(*(asyncio.to_thread(search, term, 5) for term in queries), return_exceptions=True)
     candidates = select_pages(results, topics)
     if not candidates:
@@ -65,9 +69,26 @@ async def research_events(query, search, read):
         yield "research_result", []
         return
     yield "research", {"stage": "fetch", "status": "running", "summary": f"Reading {len(candidates)} public pages in parallel."}
-    pages = await asyncio.gather(*(asyncio.to_thread(read, item["url"]) for item in candidates), return_exceptions=True)
-    sources = [_research_excerpt(item, page, topics)
-               for item, page in zip(candidates, pages, strict=True)]
+    total = len(candidates)
+    yield progress("research.read", f"Reading {total} public {'source' if total == 1 else 'sources'}...")
+
+    async def read_page(index, url):
+        page, = await asyncio.gather(asyncio.to_thread(read, url), return_exceptions=True)
+        return index, page
+
+    tasks = [asyncio.create_task(read_page(index, item["url"])) for index, item in enumerate(candidates)]
+    pages = {}
+    try:
+        for finished in asyncio.as_completed(tasks):
+            index, page = await finished
+            pages[index] = page
+            if len(pages) < total:
+                yield progress("research.read", f"Reading public sources ({len(pages)} of {total} checked)...")
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    sources = [_research_excerpt(item, pages[index], topics) for index, item in enumerate(candidates)]
     read_count = sum(not item.get("snippet_only") for item in sources)
     summary = f"Read {read_count} pages and collected {len(sources)} citation sources."
     yield "research", {"stage": "done", "status": "done", "summary": summary}

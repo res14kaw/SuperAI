@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from agent import coding_events, has_private_connection_data, parse_model_output
+from chat_progress import progress, short_detail
 from connections_hub import ConnectionError
 from intent_router import defensive_target_matches
 from ollama_client import OllamaError
@@ -21,6 +22,27 @@ class Plan(BaseModel):
         min_length=1, max_length=6
     )
     focus: Literal["workspace", "connections", "mixed", "answer"] = "mixed"
+
+
+_MCP_PROGRESS = {
+    "sha256_file": "Checking the file's SHA-256 checksum...",
+    "inspect_exif": "Inspecting the image metadata...",
+    "review_dependency_manifest": "Checking the dependency manifest...",
+    "audit_workspace_code": "Reviewing the workspace code...",
+    "rdap_domain": "Looking up public domain registration...",
+    "dns_lookup": "Checking public DNS records...",
+    "inspect_profile_link": "Inspecting the public profile link...",
+    "domain_summary": "Gathering public domain information...",
+    "resolve-library-id": "Finding the public documentation for the library...",
+    "query-docs": "Fetching public library documentation...",
+    "list_console_messages": "Checking console messages in the workspace preview...",
+    "list_network_requests": "Checking requests in the offline workspace preview...",
+    "sequentialthinking": "Recording the next task-plan step...",
+    "list_files": "Listing workspace files...",
+    "read_file": "Reading a workspace file...",
+    "read_head": "Checking the local Git reference...",
+    "recent_commits": "Reading local Git history...",
+}
 
 
 def stage(agent, status, summary):
@@ -82,11 +104,13 @@ async def connected_events(hub, approvals, advertised, step, cancellation=None,
         return
     yield "stage", stage("Connected Extensions", "running", f"Preparing {step.tool.replace('_', ' ')} via {label}.")
     try:
+        yield progress("connection.prepare", "Preparing the connected action...")
         prepared = await asyncio.to_thread(hub.prepare, step.connection_id, step.tool, step.arguments)
         approved = False
         if prepared.needs_approval:
             identifier, future = approvals.create()
             try:
+                yield progress("approval.wait", "Waiting for connected action approval...")
                 yield "approval", {"id": identifier, "path": "", "action": step.tool, "preview": prepared.preview,
                                    "external": True, "label": label}
                 try:
@@ -106,6 +130,9 @@ async def connected_events(hub, approvals, advertised, step, cancellation=None,
             lock_changed = bool(lock_private and has_private_connection_data(step.tool, result) and lock_private())
             return result, lock_changed
 
+        action = short_detail(step.tool.replace("_", " "), 50)
+        if cancellation is None or not cancellation.cancelled:
+            yield progress("connection.execute", f"Using the connected tool to {action}...")
         result, lock_changed = await asyncio.to_thread(dispatch)
     except ConnectionError as exc:
         yield "stage", stage("Connected Extensions", "failed", f"{label} could not complete the action.")
@@ -127,6 +154,7 @@ async def mcp_action_events(bridge, approvals, spec, step, cancellation, redacto
         if spec["server"] == "osint_defense" and not defensive_target_matches(spec["action"], step.arguments, message):
             yield "extension_result", {"error": "Include the exact public hostname in your current request."}
             return
+        yield progress("mcp.prepare", "Preparing the connected tool request...")
         prepared = bridge.prepare(spec["server"], spec["action"], step.arguments, offline=offline, redactor=redactor)
         approved = False
         if prepared.requires_approval:
@@ -139,6 +167,7 @@ async def mcp_action_events(bridge, approvals, spec, step, cancellation, redacto
                           for field in fields if isinstance(field, dict)]
             identifier, future = approvals.create()
             try:
+                yield progress("approval.wait", "Waiting for connected tool approval...")
                 yield "approval_required", {"id": identifier, "action": spec["action"], "label": spec["connection_label"],
                     "external": True, "target": preview["target"], "preview": preview.get("command") or spec["action"],
                     "impact": preview["impact"], "fields": fields}
@@ -151,6 +180,9 @@ async def mcp_action_events(bridge, approvals, spec, step, cancellation, redacto
             if not approved:
                 yield "extension_result", {"denied": True, "error": "The MCP request was declined or expired."}
                 return
+        if cancellation is None or not cancellation.cancelled:
+            detail = _MCP_PROGRESS.get(spec["action"], "Using the connected tool...")
+            yield progress("mcp.execute", detail)
         result = await bridge.execute(prepared, approved=approved, cancellation=cancellation, offline=offline)
         yield "extension_result", result
     except (ValueError, OSError) as exc:

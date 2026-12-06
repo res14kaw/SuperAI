@@ -3,9 +3,11 @@
 import json
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 
 import httpx
+from PIL import Image
 
 from app import create_app
 from remote_phone import CONFIG_NAME, TARGET, RemotePhone, Tailscale
@@ -116,6 +118,44 @@ class RemotePhoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(qr.headers["content-type"], "image/svg+xml")
         self.assertIn("<svg", qr.text)
         self.assertNotIn(PASSWORD, qr.text)
+
+    async def test_phone_install_metadata_and_icons_preserve_sign_in(self):
+        await self.enable_phone()
+        locked = await self.phone.get("/")
+        self.assertEqual(locked.status_code, 302)
+        self.assertEqual(locked.headers.get("location"), "/remote-login")
+        self.assertEqual((await self.login()).status_code, 200)
+
+        page = await self.phone.get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.headers.get("cache-control"), "no-store")
+        for token in ('href="/static/manifest.json"', 'href="/static/icons/superai-180.png"',
+                      'name="apple-mobile-web-app-capable"', 'name="apple-mobile-web-app-status-bar-style"',
+                      "black-translucent", "viewport-fit=cover"):
+            self.assertIn(token, page.text)
+
+        manifest_response = await self.phone.get("/static/manifest.json")
+        self.assertEqual(manifest_response.status_code, 200)
+        self.assertNotIn("set-cookie", manifest_response.headers)
+        manifest = manifest_response.json()
+        for field in ("id", "start_url", "scope"):
+            self.assertEqual(manifest[field], "/")
+        self.assertEqual(manifest["display"], "standalone")
+
+        expected_icons = {"/static/icons/superai-180.png": 180, "/static/icons/superai-512.png": 512}
+        self.assertEqual({icon["src"] for icon in manifest["icons"]}, set(expected_icons))
+        for icon in manifest["icons"]:
+            with self.subTest(icon=icon["src"]):
+                size = expected_icons[icon["src"]]
+                self.assertEqual(icon["sizes"], f"{size}x{size}")
+                response = await self.phone.get(icon["src"])
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["content-type"], "image/png")
+                self.assertNotIn("set-cookie", response.headers)
+                with Image.open(BytesIO(response.content)) as image:
+                    self.assertEqual(image.size, (size, size))
+                    self.assertEqual(image.format, "PNG")
+                    image.verify()
 
     async def test_password_rotation_disable_and_preserve_unrelated_routes(self):
         await self.enable_phone()

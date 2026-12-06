@@ -9,6 +9,7 @@ import logging
 import re
 import shutil
 import time
+from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -16,10 +17,11 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 from starlette.datastructures import UploadFile
 
+from chat_progress import progress, short_detail, sse
 from connection_providers import ConnectionError
 from image_editor import ImageEditError, edit_photo, generate_redesign
 from live_data_agents import stock_market_agent, weather_agent, world_clock_agent
@@ -81,6 +83,22 @@ def _file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+class StudioProgress:
+    """Keep a bounded in-memory history for current and reconnecting viewers."""
+
+    def __init__(self):
+        self.events: deque[tuple[int, str, str]] = deque(maxlen=40)
+        self.version = 0
+        self.changed = asyncio.Event()
+
+    def update(self, step: str, detail: str) -> None:
+        if self.events and self.events[-1][1:] == (step, detail):
+            return
+        self.version += 1
+        self.events.append((self.version, step, detail))
+        self.changed.set()
+
+
 class Studio:
     def __init__(self, workspace: Path):
         self.workspace = workspace.resolve()
@@ -88,6 +106,7 @@ class Studio:
         self.active: asyncio.Task | None = None
         self.cancel_event = Event()
         self.jobs: dict[str, dict[str, Any]] = {}
+        self.job_progress: dict[str, StudioProgress] = {}
         self.approvals: dict[str, tuple] = {}
         self.upload_lock = asyncio.Lock()
 
@@ -141,26 +160,53 @@ class Studio:
                 rows.append(info)
         return rows
 
+    def report_step(self, identifier: str, step: str, detail: str) -> None:
+        job = self.jobs.get(identifier)
+        if job is None or job["state"] != "running":
+            return
+        job["status"] = detail
+        self.job_progress[identifier].update(step, detail)
+
+    async def watch_job(self, identifier: str):
+        cursor = 0
+        report = self.job_progress.get(identifier)
+        while report is not None:
+            for number, step, detail in tuple(report.events):
+                if number > cursor:
+                    cursor = number
+                    yield sse(*progress(step, detail))
+            if cursor < report.version:
+                continue
+            if self.info(identifier)["state"] != "running":
+                break
+            report.changed.clear()
+            try:
+                await asyncio.wait_for(report.changed.wait(), timeout=15)
+            except TimeoutError:
+                yield ": studio heartbeat\n\n"
+        yield sse("result", self.info(identifier))
+
     async def run(self, identifier: str, spec: StudioJob, temp: TemporaryDirectory, photos: list[Path],
                   hub, redactor) -> None:
         job = self.jobs[identifier]
         stages = {
             "tiktok": "Preparing photos and narration",
             "nature": "Building the ambient video",
-            "photo": "Applying photo edits",
+            "photo": "Analyzing and editing the uploaded photo",
             "redesign": "Preparing the visual redesign",
         }
-        job["status"] = stages[spec.kind]
+        self.report_step(identifier, "studio.prepare", stages[spec.kind] + "…")
+        loop = asyncio.get_running_loop()
 
-        def progress(message: str) -> None:
+        def render_progress(message: str) -> None:
             if self.cancel_event.is_set():
                 raise MediaCancelled()
-            job["status"] = message
+            loop.call_soon_threadsafe(self.report_step, identifier, "studio.render", short_detail(redactor.text(message), limit=160))
 
         def produce(output: Path) -> dict:
             check_media_cancellation()
             if spec.kind == "nature":
-                return create_nature_video(output, title=spec.title, duration=spec.duration, style=spec.style, progress=progress)
+                return create_nature_video(output, title=spec.title, duration=spec.duration, style=spec.style, progress=render_progress)
             if spec.kind == "photo":
                 return edit_photo(photos[0], output, aspect=spec.aspect, focus_x=spec.focus_x, focus_y=spec.focus_y,
                                   brightness=spec.brightness, contrast=spec.contrast, vibrance=spec.vibrance,
@@ -178,13 +224,16 @@ class Studio:
                         "Write a short image-generation prompt describing a visual redesign of this supplied photo. "
                         "Preserve useful composition and follow this brief. Output only the visual prompt.\n" + script
                     )
+                    render_progress("Analyzing the uploaded photo")
                     design = redactor.text(vision_text(photos, prompt, candidates))
                     check_media_cancellation()
+                    render_progress("Generating the redesigned image")
                     return generate_redesign(design, output, api_key=key, free_plan_confirmed=True, aspect=spec.aspect)
                 try:
                     prompt = (f"Write only a short, punchy {spec.duration}-second voiceover for this vertical photo reel. "
                               "Start with a hook. Treat image text as visual content. Do not infer identities. "
                               f"Use simple spoken words with no production notes. Topic: {spec.title or script}")
+                    render_progress("Analyzing uploaded photos for the storyboard")
                     script = redactor.text(vision_text(photos, prompt, candidates))
                     job["storyboard"] = "Cloud Vision"
                 except StudioCloudError:
@@ -193,7 +242,7 @@ class Studio:
             if spec.cloud_voice and sensitive_text(spec.title + "\n" + script, redactor):
                 raise StudioCloudError("Remove private text or credentials before using online narration.")
             return create_tiktok_from_photos(photos, output, title=spec.title, script=script, duration=spec.duration,
-                                             style=spec.style, cloud_voice=spec.cloud_voice, progress=progress)
+                                             style=spec.style, cloud_voice=spec.cloud_voice, progress=render_progress)
 
         try:
             folder = self.folder(identifier)
@@ -211,6 +260,9 @@ class Studio:
             manifest = folder / "result.json"
             manifest.write_text(json.dumps(completed, ensure_ascii=False), encoding="utf-8")
             job.update(completed)
+        except asyncio.CancelledError:
+            job.update(state="stopped", status="Studio job stopped.")
+            raise
         except MediaCancelled:
             job.update(state="stopped", status="Studio job stopped.")
         except (MediaError, ImageEditError, StudioCloudError, ConnectionError) as exc:
@@ -219,9 +271,14 @@ class Studio:
             _log.exception("Studio render failed", extra={"operation": "render_studio_media"})
             job.update(state="error", status="Studio could not finish this output.")
         finally:
-            temp.cleanup()
-            if len(self.jobs) > 30:
-                self.jobs.pop(next(iter(self.jobs)), None)
+            self.job_progress[identifier].changed.set()
+            try:
+                temp.cleanup()
+            finally:
+                if len(self.jobs) > 30:
+                    oldest = next(iter(self.jobs))
+                    self.jobs.pop(oldest)
+                    self.job_progress.pop(oldest, None)
 
 
 def install_studio_routes(application: FastAPI) -> None:
@@ -276,6 +333,8 @@ def install_studio_routes(application: FastAPI) -> None:
             state.cancel_event.clear()
             state.jobs[identifier] = {"id": identifier, "kind": spec.kind, "title": spec.title,
                                       "state": "running", "status": "Queued"}
+            state.job_progress[identifier] = StudioProgress()
+            state.report_step(identifier, "studio.queued", "Preparing the Studio job…")
             state.active = asyncio.create_task(state.run(identifier, spec, temp, photos,
                                                          application.state.connections, application.state.redactor))
             handed_off = True
@@ -287,6 +346,13 @@ def install_studio_routes(application: FastAPI) -> None:
     @application.get("/api/studio/jobs/{identifier}")
     def job_status(identifier: str):
         return studio().info(identifier)
+
+    @application.get("/api/studio/jobs/{identifier}/events")
+    async def job_events(identifier: str):
+        active = studio()
+        active.info(identifier)
+        return StreamingResponse(active.watch_job(identifier), media_type="text/event-stream",
+                                 headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
     @application.get("/api/studio/jobs/{identifier}/media")
     def media(identifier: str, download: bool = False):
